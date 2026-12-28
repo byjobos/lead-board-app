@@ -54,7 +54,7 @@ try { db.exec('ALTER TABLE grab_runs ADD COLUMN steps INTEGER'); } catch { /* al
 
 const BOARDS = [
   { slug: 'sovy',    name: 'Sovy Realty Lead Board',        tagline: 'Rentals & home buyers · Texas' },
-  { slug: 'ao1',     name: 'AO1 Roofing Lead Board',        tagline: 'Roofing · Houston area only' },
+  { slug: 'ao1',     name: 'AO1 Commercial Lead Board', tagline: 'Commercial roofing · Houston East & Southeast' },
   { slug: 'jana',    name: 'Jana Lead Board',               tagline: 'Home warranty · Fidelity National Home Warranty · Houston East & South' },
   { slug: 'jessika', name: 'Jessika Lead Board',            tagline: 'Homes & realtors · Texas City / Lago Mar' },
   { slug: 'sabi',    name: 'Sabi Lead Board',               tagline: 'KB Home new construction · Jarrell' },
@@ -71,12 +71,12 @@ const STARTER_GROUPS = {
     ['Fort Hood housing', 'Fort Hood, Texas', ''],
   ],
   ao1: [
-    ['Houston Homeowners', 'Houston, Texas', ''],
-    ['Pasadena TX Community', 'Pasadena, Texas', ''],
-    ['Baytown Neighbors', 'Baytown, Texas', ''],
-    ['Pearland Community Board', 'Pearland, Texas', ''],
-    ['Cypress TX Neighbors', 'Cypress, Texas', ''],
-    ['The Woodlands Community', 'The Woodlands, Texas', ''],
+    ['Houston Commercial Real Estate', 'Houston, Texas', ''],
+    ['Houston Property Managers', 'Houston, Texas', ''],
+    ['Pasadena TX Business Owners', 'Pasadena, Texas', ''],
+    ['Baytown Business Community', 'Baytown, Texas', ''],
+    ['Pearland Business Network', 'Pearland, Texas', ''],
+    ['League City Business Owners', 'League City, Texas', ''],
   ],
   jana: [
     ['Pasadena TX Homeowners', 'Pasadena, Texas', ''],
@@ -147,7 +147,19 @@ function deriveType(text) {
   return 'rental';
 }
 
-function parseBlock(block, defaultArea, defaultSource) {
+/* AO1 is a commercial-only board: a pasted lead's badge is the kind of
+   commercial roof work it sounds like, not a renter/buyer guess. */
+function deriveAo1Kind(text) {
+  const t = String(text || '');
+  if (/(coating|silicone|elastomeric)/i.test(t)) return 'roof_coating';
+  if (/(maintenance|service plan|preventive)/i.test(t)) return 'maintenance_plan';
+  if (/(storm|hail|hurricane|wind damage)/i.test(t)) return 'storm_damage';
+  if (/(re-?roof|replacement|new roof|tear[- ]?off)/i.test(t)) return 're_roof';
+  if (/(leak|repair)/i.test(t)) return 'leak_repair';
+  return 'free_inspection';
+}
+
+function parseBlock(block, defaultArea, defaultSource, slug) {
   const lines = block.split('\n').map(l => l.trim()).filter(Boolean);
   if (!lines.length) return null;
   let link = '', profile = '';
@@ -174,16 +186,16 @@ function parseBlock(block, defaultArea, defaultSource) {
   return {
     name: name || 'Unknown', summary: ex.summary, contact: ex.contact, link, profile_link: profile,
     area: defaultArea || '', source: defaultSource || '', post_date: date, priority: pri,
-    type: deriveType(text),
+    type: slug === 'ao1' ? deriveAo1Kind(text) : deriveType(text),
   };
 }
 
-function parseLeadList(text, defaultArea, defaultSource) {
+function parseLeadList(text, defaultArea, defaultSource, slug) {
   const blocks = text.split(/\n\s*\n|\n-{3,}\n/).map(b => b.trim()).filter(Boolean);
   const out = [];
   for (const b of blocks) {
     if (/^#/.test(b) && !/\n/.test(b)) continue;
-    const lead = parseBlock(b, defaultArea, defaultSource);
+    const lead = parseBlock(b, defaultArea, defaultSource, slug);
     if (lead) out.push(lead);
   }
   return out;
@@ -355,7 +367,7 @@ function publicLead(row, viewer) {
   const out = {
     id: row.id, name: row.name, summary: row.summary, link: row.link, area: row.area,
     source: row.source, post_date: row.post_date, priority: row.priority,
-    type: row.type || deriveType((row.name || '') + ' ' + (row.summary || '')),
+    type: row.type || (row.board_slug === 'ao1' ? deriveAo1Kind((row.name || '') + ' ' + (row.summary || '')) : deriveType((row.name || '') + ' ' + (row.summary || ''))),
     created_at: row.created_at,
     placement: row.placement, status: row.status, followed_up: !!row.followed_up,
     claimed_by: row.claimed_by, offered_to: row.offered_to, offer_expires_at: row.offer_expires_at,
@@ -464,7 +476,7 @@ async function api(req, res, slug, action) {
 
     case 'add-lead': {
       if (needAdmin()) return;
-      const leads = parseLeadList(String(body.text || ''), body.area || '', body.source || '');
+      const leads = parseLeadList(String(body.text || ''), body.area || '', body.source || '', slug);
       if (!leads.length) return sendJson(res, 400, { error: 'Could not read that lead.' });
       const ins = db.prepare(`INSERT INTO leads (board_slug,name,summary,contact,link,profile_link,area,source,post_date,priority,type,placement,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,'staging',?)`);
       for (const l of leads) ins.run(slug, l.name, l.summary, l.contact, l.link, l.profile_link, l.area, l.source, l.post_date, l.priority, l.type, new Date().toISOString());
@@ -787,7 +799,12 @@ function fmtAdded(iso) {
   return d.toLocaleDateString('en-US', { month:'short', day:'numeric' }) + ' · ' +
          d.toLocaleTimeString('en-US', { hour:'numeric', minute:'2-digit' });
 }
-const TYPE_LABELS = { rental: 'RENTAL', buying: 'BUYING', new_home: 'NEW HOME' };
+const TYPE_LABELS = { rental: 'RENTAL', buying: 'BUYING', new_home: 'NEW HOME',
+  property_management: 'PROPERTY MGMT', church: 'CHURCH', school: 'SCHOOL', warehouse: 'WAREHOUSE',
+  self_storage: 'SELF-STORAGE', hotel: 'HOTEL', dealership: 'DEALERSHIP', retail: 'RETAIL',
+  medical: 'MEDICAL', senior_living: 'SENIOR LIVING', contractor: 'CONTRACTOR', marina: 'MARINA',
+  other_commercial: 'COMMERCIAL', free_inspection: 'FREE INSPECTION', leak_repair: 'LEAK & REPAIR',
+  re_roof: 'RE-ROOF', storm_damage: 'STORM DAMAGE', roof_coating: 'ROOF COATING', maintenance_plan: 'MAINTENANCE PLAN' };
 function typeLabel(l) { return l.type ? (TYPE_LABELS[l.type] || String(l.type).toUpperCase().replace(/_/g, ' ')) : ''; }
 function metaLine(l) {
   let m = '';
@@ -1312,8 +1329,1847 @@ function backfillAreas() {
   }
 }
 
+
+/* ---------------- AO1 commercial target seed ----------------
+   The Dec 28, 2026 research sweeps (~/workspace/ao1-commercial-2027/target-list/)
+   produced 165 commercial accounts in AO1's Houston East & Southeast
+   territory; Kemah Boardwalk appeared in two sweeps, so 164 unique accounts
+   are baked in below. On startup, if the AO1 board has no leads at all, the
+   accounts land in AO1 staging as free-inspection targets, each with its
+   account type, area, street address, phone and website, and the sweeps'
+   verify-before-outreach flags as research notes. A board that already has
+   leads is never touched, so restarts and upgrades cannot duplicate them. */
+const AO1_TARGETS = [
+ {
+  "n": "Real Property Management Prestige",
+  "t": "property_management",
+  "a": "Nassau Bay, Texas",
+  "ad": "1100 E NASA Pkwy, Suite 103, Nassau Bay, TX 77058",
+  "c": "281-984-7463",
+  "l": "https://prestigerpm.com",
+  "s": "Property management (apartments/multifamily, condos, single-family) · 1100 E NASA Pkwy, Suite 103, Nassau Bay, TX 77058 · Commercial target: free roof inspection.",
+  "f": [
+   "Real Property Management Prestige: its own site's listing data gives the Nassau Bay address used above, and the firm describes its HQ as Seabrook; one directory also lists 907 S Friendswood Dr, Suite 105, Friendswood, TX 77546.",
+   "Coverage gaps: Very few dedicated management firms are physically based in Baytown, Deer Park, La Porte, Channelview, Galena Park, or South Houston proper; those cities are mostly served by the Clear Lake, Pasadena-area, and Houston-based firms above. No qualifying firm was found based in Galena Park or Kemah itself (Kemah-area properties appear under West Plaza Management and Real Property Management Prestige)."
+  ]
+ },
+ {
+  "n": "Associa Houston Community Management Services",
+  "t": "property_management",
+  "a": "Houston, Texas",
+  "ad": "18333 Egret Bay Blvd, Suite 305, Houston, TX 77058",
+  "c": "832-864-1200",
+  "l": "https://houcomm.com",
+  "s": "Community association management (HOA/condo; also commercial clients) · 18333 Egret Bay Blvd, Suite 305, Houston, TX 77058 · Commercial target: free roof inspection.",
+  "f": [
+   "Associa Houston Community Management Services: older listings (incl. BBB) show 17049 El Camino Real, Suite 100, Houston, TX 77058; the firm's current site shows the Egret Bay Blvd address used above."
+  ]
+ },
+ {
+  "n": "Goodwin & Company (Goodwin Management Inc.)",
+  "t": "property_management",
+  "a": "Houston, Texas",
+  "ad": "1300 Hercules Ave, Suite 210, Houston, TX 77058",
+  "c": "281-481-8062",
+  "l": "https://goodwin-co.com",
+  "s": "HOA/condo & community management, incl. commercial property · 1300 Hercules Ave, Suite 210, Houston, TX 77058 · Commercial target: free roof inspection.",
+  "f": [
+   "Goodwin & Company: one page on the firm's site displayed 281-481-8026, while its other pages, BBB, and directories show 281-481-8062 (used above). One digit differs — verify by calling."
+  ]
+ },
+ {
+  "n": "RDM Realty",
+  "t": "property_management",
+  "a": "League City, Texas",
+  "ad": "2925 Gulf Fwy South, League City, TX 77573",
+  "c": "832-297-2450",
+  "l": "https://rdmbrokers.com",
+  "s": "Property management · 2925 Gulf Fwy South, League City, TX 77573 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Pearland Property Management",
+  "t": "property_management",
+  "a": "Pearland, Texas",
+  "ad": "PO Box 3232, Pearland, TX 77588 (mailing address; street address not listed)",
+  "c": "713-933-5380",
+  "l": "https://pearlandpm.com",
+  "s": "Property management · PO Box 3232, Pearland, TX 77588 (mailing address; street address not listed) · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Prestige Association Management Group",
+  "t": "property_management",
+  "a": "Houston, Texas",
+  "ad": "855 Uvalde Rd, Houston, TX 77015",
+  "c": "281-607-7701",
+  "l": "",
+  "s": "HOA / association management · 855 Uvalde Rd, Houston, TX 77015 · Commercial target: free roof inspection.",
+  "f": [
+   "Real Property Management Prestige: its own site's listing data gives the Nassau Bay address used above, and the firm describes its HQ as Seabrook; one directory also lists 907 S Friendswood Dr, Suite 105, Friendswood, TX 77546.",
+   "Coverage gaps: Very few dedicated management firms are physically based in Baytown, Deer Park, La Porte, Channelview, Galena Park, or South Houston proper; those cities are mostly served by the Clear Lake, Pasadena-area, and Houston-based firms above. No qualifying firm was found based in Galena Park or Kemah itself (Kemah-area properties appear under West Plaza Management and Real Property Management Prestige)."
+  ]
+ },
+ {
+  "n": "Keyrenter Houston (Keyrenter Property Management Houston)",
+  "t": "property_management",
+  "a": "Houston, Texas",
+  "ad": "3300 Lyons Ave, Suite 101-F, Houston, TX 77020",
+  "c": "713-322-7368",
+  "l": "https://keyrenterhouston.com",
+  "s": "Property management · 3300 Lyons Ave, Suite 101-F, Houston, TX 77020 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Quality Properties 360",
+  "t": "property_management",
+  "a": "Houston, Texas",
+  "ad": "4012 Chartres St, Houston, TX 77004",
+  "c": "713-987-7000",
+  "l": "https://qualityproperties360.com",
+  "s": "Property management · 4012 Chartres St, Houston, TX 77004 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Tarantino Properties, Inc.",
+  "t": "property_management",
+  "a": "Houston, Texas",
+  "ad": "7887 San Felipe St, Suite 237, Houston, TX 77063",
+  "c": "713-974-4292",
+  "l": "https://tarantino.com",
+  "s": "Commercial property management + apartment management · 7887 San Felipe St, Suite 237, Houston, TX 77063 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Partners Real Estate (formerly NAI Partners)",
+  "t": "property_management",
+  "a": "Houston, Texas",
+  "ad": "1360 Post Oak Blvd, Suite 1900, Houston, TX 77056",
+  "c": "713-629-0500",
+  "l": "https://partnersrealestate.com",
+  "s": "Commercial property management · 1360 Post Oak Blvd, Suite 1900, Houston, TX 77056 · Commercial target: free roof inspection.",
+  "f": [
+   "Social media: Facebook/LinkedIn URLs are marked \"not listed\" unless a search result surfaced the exact page (only Partners Real Estate's LinkedIn, under its former NAI Partners name, was surfaced). Most of these firms do have social pages; the exact URLs simply were not verified in this pass and were not guessed."
+  ]
+ },
+ {
+  "n": "Moody Rambin",
+  "t": "property_management",
+  "a": "Houston, Texas",
+  "ad": "3003 W Alabama St, Houston, TX 77098 (corporate office)",
+  "c": "713-271-5900",
+  "l": "https://moodyrambin.com",
+  "s": "Commercial property management · 3003 W Alabama St, Houston, TX 77098 (corporate office) · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Boxer Property Management Corporation",
+  "t": "property_management",
+  "a": "Houston, Texas",
+  "ad": "7324 Southwest Fwy, Suite 1900, Houston, TX 77074 (HQ)",
+  "c": "713-777-7368",
+  "l": "https://boxerproperty.com",
+  "s": "Commercial property management (office/retail) · 7324 Southwest Fwy, Suite 1900, Houston, TX 77074 (HQ) · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Asset Living",
+  "t": "property_management",
+  "a": "Houston, Texas",
+  "ad": "945 Bunker Hill Rd, Floor 14, Houston, TX 77024",
+  "c": "713-782-5800",
+  "l": "https://assetliving.com",
+  "s": "Apartment management · 945 Bunker Hill Rd, Floor 14, Houston, TX 77024 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "AOG Living (Allied Orion Group, LLC)",
+  "t": "property_management",
+  "a": "Houston, Texas",
+  "ad": "19219 Katy Fwy, Suite 500, Houston, TX 77094",
+  "c": "713-622-5844",
+  "l": "https://aogliving.com",
+  "s": "Apartment management · 19219 Katy Fwy, Suite 500, Houston, TX 77094 · Commercial target: free roof inspection.",
+  "f": [
+   "AOG Living: some directories still show a former HQ at 2051 Greenhouse Rd, Suite 300, Houston, TX 77084; the firm's own site and BBB show the Katy Fwy address used above."
+  ]
+ },
+ {
+  "n": "Camden Property Trust",
+  "t": "property_management",
+  "a": "Houston, Texas",
+  "ad": "11 Greenway Plaza, Suite 2400, Houston, TX 77046",
+  "c": "713-354-2500",
+  "l": "https://camdenliving.com",
+  "s": "Apartment management (owner/operator REIT) · 11 Greenway Plaza, Suite 2400, Houston, TX 77046 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Rockwell Management Corporation",
+  "t": "property_management",
+  "a": "Houston, Texas",
+  "ad": "10101 Fondren Rd, Suite 460, Houston, TX 77096",
+  "c": "713-957-8993",
+  "l": "https://rockwellmgmt.com",
+  "s": "Apartment management + commercial office management · 10101 Fondren Rd, Suite 460, Houston, TX 77096 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Blazer Real Estate Services, LLC",
+  "t": "property_management",
+  "a": "Houston, Texas",
+  "ad": "4001 W Sam Houston Pkwy N, Suite 100, Houston, TX 77043",
+  "c": "713-955-1155",
+  "l": "",
+  "s": "Apartment management · 4001 W Sam Houston Pkwy N, Suite 100, Houston, TX 77043 · Commercial target: free roof inspection.",
+  "f": [
+   "Windsor Gardens (Blazer): unit counts conflict sharply across sources (192 vs. 1,502), so no unit count is cited for it."
+  ]
+ },
+ {
+  "n": "Portico Property Management",
+  "t": "property_management",
+  "a": "Katy, Texas",
+  "ad": "1400 Ravello Rd, Suite N110, Katy, TX 77449",
+  "c": "877-226-5502",
+  "l": "",
+  "s": "Apartment management · 1400 Ravello Rd, Suite N110, Katy, TX 77449 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "West Plaza Management",
+  "t": "property_management",
+  "a": "Houston, Texas",
+  "ad": "2825 Wilcrest Dr, Houston, TX 77042",
+  "c": "713-782-2233",
+  "l": "https://westplaza.com",
+  "s": "Commercial property management + apartment & marina condo management · 2825 Wilcrest Dr, Houston, TX 77042 · Commercial target: free roof inspection.",
+  "f": [
+   "Coverage gaps: Very few dedicated management firms are physically based in Baytown, Deer Park, La Porte, Channelview, Galena Park, or South Houston proper; those cities are mostly served by the Clear Lake, Pasadena-area, and Houston-based firms above. No qualifying firm was found based in Galena Park or Kemah itself (Kemah-area properties appear under West Plaza Management and Real Property Management Prestige)."
+  ]
+ },
+ {
+  "n": "Atlas Property Management",
+  "t": "property_management",
+  "a": "Houston, Texas",
+  "ad": "1235 N Loop W, Suite 502, Houston, TX 77008",
+  "c": "903-400-4091",
+  "l": "https://atlasmanagementtx.com",
+  "s": "Property management · 1235 N Loop W, Suite 502, Houston, TX 77008 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Terrapoint Property Management",
+  "t": "property_management",
+  "a": "Houston, Texas",
+  "ad": "",
+  "c": "713-766-1697",
+  "l": "https://terrapointpropertymanagement.com",
+  "s": "Property management · Address not listed · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "ARC Management",
+  "t": "property_management",
+  "a": "Houston, Texas",
+  "ad": "10235 West Little York Rd, Suite 170, Houston, TX 77041",
+  "c": "",
+  "l": "",
+  "s": "Commercial property management · 10235 West Little York Rd, Suite 170, Houston, TX 77041 · Commercial target: free roof inspection.",
+  "f": [
+   "Weaker fits included deliberately: StressFree Property Solutions (#23) and the single-family-leaning local firms (#4, #5, #7, #8, #20, #21) manage mostly houses rather than large commercial roofs, but they control maintenance/vendor decisions for portfolios inside the territory. ARC Management (#22) is thin on published contact data — only its address and commercial focus could be confirmed."
+  ]
+ },
+ {
+  "n": "StressFree Property Solutions",
+  "t": "property_management",
+  "a": "Cypress, Texas",
+  "ad": "17844 Mound Rd, Suite I, Cypress, TX 77433",
+  "c": "713-264-8240",
+  "l": "https://stressfreepropertysolutions.com",
+  "s": "Property management · 17844 Mound Rd, Suite I, Cypress, TX 77433 · Commercial target: free roof inspection.",
+  "f": [
+   "Weaker fits included deliberately: StressFree Property Solutions (#23) and the single-family-leaning local firms (#4, #5, #7, #8, #20, #21) manage mostly houses rather than large commercial roofs, but they control maintenance/vendor decisions for portfolios inside the territory. ARC Management (#22) is thin on published contact data — only its address and commercial focus could be confirmed."
+  ]
+ },
+ {
+  "n": "Knightvest Residential",
+  "t": "property_management",
+  "a": "Webster, Texas",
+  "ad": "The Haven, 15902 Galveston Rd, Webster, TX 77598 (HQ: Dallas, TX)",
+  "c": "214-989-7061 (corporate)",
+  "l": "https://knightvestresidential.com",
+  "s": "Apartment management · The Haven, 15902 Galveston Rd, Webster, TX 77598 (HQ: Dallas, TX) · Commercial target: free roof inspection.",
+  "f": [
+   "Knightvest / The Haven: the property's own phone appears differently across listings ((346) 466-3690 vs. (281) 502-4732), so the corporate number is used in the table instead."
+  ]
+ },
+ {
+  "n": "RPM Living",
+  "t": "property_management",
+  "a": "Webster, Texas",
+  "ad": "The Veridian at Clear Lake, 695 Pineloch Dr, Webster, TX 77598 (HQ: Austin, TX)",
+  "c": "property leasing office: 832-345-9583",
+  "l": "",
+  "s": "Apartment management · The Veridian at Clear Lake, 695 Pineloch Dr, Webster, TX 77598 (HQ: Austin, TX) · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Silver Tree Residential, LLC",
+  "t": "property_management",
+  "a": "Houston, Texas",
+  "ad": "El Redentor Apartments I & II, 8800 & 8815 Frey Rd, Houston, TX 77034 (HQ: Memphis, TN)",
+  "c": "901-237-1857 (manager contact per HUD listing)",
+  "l": "",
+  "s": "Apartment management (affordable/senior) · El Redentor Apartments I & II, 8800 & 8815 Frey Rd, Houston, TX 77034 (HQ: Memphis, TN) · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Mayfair Management Group, LLC",
+  "t": "property_management",
+  "a": "South Houston, Texas",
+  "ad": "Granada Terrace, 1301 Avenue A, South Houston, TX 77587",
+  "c": "",
+  "l": "",
+  "s": "Apartment management (affordable) · Granada Terrace, 1301 Avenue A, South Houston, TX 77587 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Grace Church Houston",
+  "t": "church",
+  "a": "Houston, Texas",
+  "ad": "14505 Gulf Fwy, Houston, TX 77034",
+  "c": "(713) 363-2500",
+  "l": "https://mygrace.com",
+  "s": "Church · 14505 Gulf Fwy, Houston, TX 77034 · Commercial target: free roof inspection.",
+  "f": [
+   "Biggest facilities first: Grace Church Houston publicly describes itself as a megachurch with a congregation of over 10,000 (86-acre campus history, main auditorium opened 2006). Sagemont Church is a large multi-building southeast Houston campus (worship center, student building, counseling center). Lutheran South Academy is an 850+ student PreK-12 campus with five main buildings. Bay Area Christian School serves 950+ students on its League City campus with its own athletic center. These four plus St. Clare (parish + school on one campus) and First Baptist Pasadena / FBCA (church + PreK-12 academy on one campus) are the largest roof footprints on the list.",
+   "Not included: Grace Christian Academy (League City, on Grace Church's former League City site) — real school in territory, but no publicly listed phone/address was confirmed in this pass. Second Baptist Church South Campus (12008 Shadow Creek Pkwy, Pearland) — address confirmed in directories, but no campus phone or official listing details were captured; add after verification."
+  ]
+ },
+ {
+  "n": "Sagemont Church",
+  "t": "church",
+  "a": "Houston, Texas",
+  "ad": "11300 S Sam Houston Pkwy E, Houston, TX 77089",
+  "c": "(281) 481-8770",
+  "l": "https://sagemontchurch.org",
+  "s": "Church · 11300 S Sam Houston Pkwy E, Houston, TX 77089 · Commercial target: free roof inspection.",
+  "f": [
+   "Biggest facilities first: Grace Church Houston publicly describes itself as a megachurch with a congregation of over 10,000 (86-acre campus history, main auditorium opened 2006). Sagemont Church is a large multi-building southeast Houston campus (worship center, student building, counseling center). Lutheran South Academy is an 850+ student PreK-12 campus with five main buildings. Bay Area Christian School serves 950+ students on its League City campus with its own athletic center. These four plus St. Clare (parish + school on one campus) and First Baptist Pasadena / FBCA (church + PreK-12 academy on one campus) are the largest roof footprints on the list."
+  ]
+ },
+ {
+  "n": "First Baptist Church Pasadena",
+  "t": "church",
+  "a": "Pasadena, Texas",
+  "ad": "7500 Fairmont Pkwy, Pasadena, TX 77505",
+  "c": "(281) 991-1232",
+  "l": "https://fbp.org",
+  "s": "Church · 7500 Fairmont Pkwy, Pasadena, TX 77505 · Commercial target: free roof inspection.",
+  "f": [
+   "Biggest facilities first: Grace Church Houston publicly describes itself as a megachurch with a congregation of over 10,000 (86-acre campus history, main auditorium opened 2006). Sagemont Church is a large multi-building southeast Houston campus (worship center, student building, counseling center). Lutheran South Academy is an 850+ student PreK-12 campus with five main buildings. Bay Area Christian School serves 950+ students on its League City campus with its own athletic center. These four plus St. Clare (parish + school on one campus) and First Baptist Pasadena / FBCA (church + PreK-12 academy on one campus) are the largest roof footprints on the list.",
+   "Shared campuses: First Baptist Christian Academy (#4) sits on the same campus as First Baptist Church Pasadena (#3) — one roofing decision maker likely covers both. Same for St. Clare church (#21) and school (#22)."
+  ]
+ },
+ {
+  "n": "First Baptist Christian Academy",
+  "t": "school",
+  "a": "Pasadena, Texas",
+  "ad": "7500 Fairmont Pkwy, Pasadena, TX 77505",
+  "c": "(281) 991-9191",
+  "l": "https://fbcatx.org",
+  "s": "Private School · 7500 Fairmont Pkwy, Pasadena, TX 77505 · Commercial target: free roof inspection.",
+  "f": [
+   "Shared campuses: First Baptist Christian Academy (#4) sits on the same campus as First Baptist Church Pasadena (#3) — one roofing decision maker likely covers both. Same for St. Clare church (#21) and school (#22)."
+  ]
+ },
+ {
+  "n": "Life Church — League City Campus",
+  "t": "church",
+  "a": "League City, Texas",
+  "ad": "1101 S Egret Bay Blvd, League City, TX 77573",
+  "c": "(713) 910-1911",
+  "l": "https://life.cc",
+  "s": "Church · 1101 S Egret Bay Blvd, League City, TX 77573 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Life Church — Pasadena Campus",
+  "t": "church",
+  "a": "Pasadena, Texas",
+  "ad": "5125 Preston Ave, Pasadena, TX 77505",
+  "c": "(713) 910-1911",
+  "l": "https://life.cc",
+  "s": "Church · 5125 Preston Ave, Pasadena, TX 77505 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Clearpoint Church",
+  "t": "church",
+  "a": "Pasadena, Texas",
+  "ad": "5151 E Sam Houston Pkwy S, Pasadena, TX 77505",
+  "c": "",
+  "l": "https://clearpoint.org",
+  "s": "Church · 5151 E Sam Houston Pkwy S, Pasadena, TX 77505 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Parkgate Community Church",
+  "t": "church",
+  "a": "Pasadena, Texas",
+  "ad": "3715 Preston Ave, Pasadena, TX 77505",
+  "c": "(281) 487-4283",
+  "l": "",
+  "s": "Church · 3715 Preston Ave, Pasadena, TX 77505 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Greater Harvest Community Church",
+  "t": "church",
+  "a": "Pasadena, Texas",
+  "ad": "2121 Genoa Red Bluff Rd, Pasadena, TX 77505",
+  "c": "(281) 991-9000",
+  "l": "",
+  "s": "Church · 2121 Genoa Red Bluff Rd, Pasadena, TX 77505 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Faith Family Church",
+  "t": "church",
+  "a": "Baytown, Texas",
+  "ad": "6500 N Main St, Baytown, TX 77521",
+  "c": "(281) 837-5626",
+  "l": "https://myfaithfamily.org",
+  "s": "Church · 6500 N Main St, Baytown, TX 77521 · Commercial target: free roof inspection.",
+  "f": [
+   "Multi-campus churches: Life Church (#5, #6) is one organization with campuses in League City and Pasadena; the (713) 910-1911 number is the church's published main number. New Hope Church (#24) also runs a 288 Campus (3640 County Rd 58, Manvel) and a Friendswood Campus (108 W Edgewood Dr, Friendswood) under the same (281) 604-4000 number. Faith Family Church (#10) also has a League City campus meeting at Clear Falls High School (no owned building there yet) and a La Porte campus meeting at a school — only the Baytown campus is an owned facility."
+  ]
+ },
+ {
+  "n": "Christian Life Community Church",
+  "t": "church",
+  "a": "Baytown, Texas",
+  "ad": "2100 James Bowie Dr, Baytown, TX 77520",
+  "c": "(713) 631-4851",
+  "l": "",
+  "s": "Church · 2100 James Bowie Dr, Baytown, TX 77520 · Commercial target: free roof inspection.",
+  "f": [
+   "Biggest facilities first: Grace Church Houston publicly describes itself as a megachurch with a congregation of over 10,000 (86-acre campus history, main auditorium opened 2006). Sagemont Church is a large multi-building southeast Houston campus (worship center, student building, counseling center). Lutheran South Academy is an 850+ student PreK-12 campus with five main buildings. Bay Area Christian School serves 950+ students on its League City campus with its own athletic center. These four plus St. Clare (parish + school on one campus) and First Baptist Pasadena / FBCA (church + PreK-12 academy on one campus) are the largest roof footprints on the list.",
+   "Shared campuses: First Baptist Christian Academy (#4) sits on the same campus as First Baptist Church Pasadena (#3) — one roofing decision maker likely covers both. Same for St. Clare church (#21) and school (#22).",
+   "Phone discrepancy to verify: Baytown Christian Academy's own documents and TAAPS directory list (281) 421-4150, but the federal NCES private school survey lists (936) 329-5726. Confirm which is current before calling."
+  ]
+ },
+ {
+  "n": "Baytown Christian Academy",
+  "t": "school",
+  "a": "Baytown, Texas",
+  "ad": "5555 N Main St, Baytown, TX 77521",
+  "c": "(281) 421-4150",
+  "l": "https://gobca.org",
+  "s": "Private School · 5555 N Main St, Baytown, TX 77521 · Commercial target: free roof inspection.",
+  "f": [
+   "Multi-campus churches: Life Church (#5, #6) is one organization with campuses in League City and Pasadena; the (713) 910-1911 number is the church's published main number. New Hope Church (#24) also runs a 288 Campus (3640 County Rd 58, Manvel) and a Friendswood Campus (108 W Edgewood Dr, Friendswood) under the same (281) 604-4000 number. Faith Family Church (#10) also has a League City campus meeting at Clear Falls High School (no owned building there yet) and a La Porte campus meeting at a school — only the Baytown campus is an owned facility.",
+   "Phone discrepancy to verify: Baytown Christian Academy's own documents and TAAPS directory list (281) 421-4150, but the federal NCES private school survey lists (936) 329-5726. Confirm which is current before calling."
+  ]
+ },
+ {
+  "n": "Monument Baptist Church",
+  "t": "church",
+  "a": "Deer Park, Texas",
+  "ad": "3602 East Blvd, Deer Park, TX 77536",
+  "c": "",
+  "l": "https://monumentbaptistchurch.org",
+  "s": "Church · 3602 East Blvd, Deer Park, TX 77536 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Faithbridge Church",
+  "t": "church",
+  "a": "Deer Park, Texas",
+  "ad": "4711 Center St, Deer Park, TX 77536",
+  "c": "(281) 479-8076",
+  "l": "https://faithbridgechurch.com",
+  "s": "Church · 4711 Center St, Deer Park, TX 77536 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Liberty Christian Classical Academy",
+  "t": "school",
+  "a": "Deer Park, Texas",
+  "ad": "4325 W Pasadena Blvd, Deer Park, TX 77536",
+  "c": "",
+  "l": "",
+  "s": "Private School · 4325 W Pasadena Blvd, Deer Park, TX 77536 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Life Community Church",
+  "t": "church",
+  "a": "La Porte, Texas",
+  "ad": "9529 W Fairmont Pkwy, La Porte, TX 77571",
+  "c": "",
+  "l": "",
+  "s": "Church · 9529 W Fairmont Pkwy, La Porte, TX 77571 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Lutheran South Academy",
+  "t": "school",
+  "a": "Houston, Texas",
+  "ad": "12555 Ryewater Dr, Houston, TX 77089",
+  "c": "(281) 464-8299",
+  "l": "https://lutheransouth.org",
+  "s": "Private School · 12555 Ryewater Dr, Houston, TX 77089 · Commercial target: free roof inspection.",
+  "f": [
+   "Biggest facilities first: Grace Church Houston publicly describes itself as a megachurch with a congregation of over 10,000 (86-acre campus history, main auditorium opened 2006). Sagemont Church is a large multi-building southeast Houston campus (worship center, student building, counseling center). Lutheran South Academy is an 850+ student PreK-12 campus with five main buildings. Bay Area Christian School serves 950+ students on its League City campus with its own athletic center. These four plus St. Clare (parish + school on one campus) and First Baptist Pasadena / FBCA (church + PreK-12 academy on one campus) are the largest roof footprints on the list."
+  ]
+ },
+ {
+  "n": "Bay Area Christian School",
+  "t": "school",
+  "a": "League City, Texas",
+  "ad": "4800 W Main St, League City, TX 77573",
+  "c": "(281) 332-4814",
+  "l": "https://bacschool.org",
+  "s": "Private School · 4800 W Main St, League City, TX 77573 · Commercial target: free roof inspection.",
+  "f": [
+   "Biggest facilities first: Grace Church Houston publicly describes itself as a megachurch with a congregation of over 10,000 (86-acre campus history, main auditorium opened 2006). Sagemont Church is a large multi-building southeast Houston campus (worship center, student building, counseling center). Lutheran South Academy is an 850+ student PreK-12 campus with five main buildings. Bay Area Christian School serves 950+ students on its League City campus with its own athletic center. These four plus St. Clare (parish + school on one campus) and First Baptist Pasadena / FBCA (church + PreK-12 academy on one campus) are the largest roof footprints on the list."
+  ]
+ },
+ {
+  "n": "Gateway Community Church",
+  "t": "church",
+  "a": "Webster, Texas",
+  "ad": "760 Clear Lake City Blvd, Webster, TX 77598",
+  "c": "(281) 286-1515",
+  "l": "https://gateway.cc",
+  "s": "Church · 760 Clear Lake City Blvd, Webster, TX 77598 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Gloria Dei Lutheran Church",
+  "t": "church",
+  "a": "Nassau Bay, Texas",
+  "ad": "18220 Upper Bay Rd, Houston, TX 77058",
+  "c": "(281) 333-4535",
+  "l": "https://gdlc.org",
+  "s": "Church · 18220 Upper Bay Rd, Houston, TX 77058 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "St. Clare of Assisi Catholic Church",
+  "t": "church",
+  "a": "Houston, Texas",
+  "ad": "3131 El Dorado Blvd, Houston, TX 77059",
+  "c": "(281) 286-7729",
+  "l": "https://stclarehouston.org",
+  "s": "Church · 3131 El Dorado Blvd, Houston, TX 77059 · Commercial target: free roof inspection.",
+  "f": [
+   "Biggest facilities first: Grace Church Houston publicly describes itself as a megachurch with a congregation of over 10,000 (86-acre campus history, main auditorium opened 2006). Sagemont Church is a large multi-building southeast Houston campus (worship center, student building, counseling center). Lutheran South Academy is an 850+ student PreK-12 campus with five main buildings. Bay Area Christian School serves 950+ students on its League City campus with its own athletic center. These four plus St. Clare (parish + school on one campus) and First Baptist Pasadena / FBCA (church + PreK-12 academy on one campus) are the largest roof footprints on the list.",
+   "Shared campuses: First Baptist Christian Academy (#4) sits on the same campus as First Baptist Church Pasadena (#3) — one roofing decision maker likely covers both. Same for St. Clare church (#21) and school (#22)."
+  ]
+ },
+ {
+  "n": "St. Clare of Assisi Catholic School",
+  "t": "school",
+  "a": "Houston, Texas",
+  "ad": "3131 El Dorado Blvd, Houston, TX 77059",
+  "c": "(281) 286-3395",
+  "l": "https://stclarehouston.org",
+  "s": "Private School · 3131 El Dorado Blvd, Houston, TX 77059 · Commercial target: free roof inspection.",
+  "f": [
+   "Biggest facilities first: Grace Church Houston publicly describes itself as a megachurch with a congregation of over 10,000 (86-acre campus history, main auditorium opened 2006). Sagemont Church is a large multi-building southeast Houston campus (worship center, student building, counseling center). Lutheran South Academy is an 850+ student PreK-12 campus with five main buildings. Bay Area Christian School serves 950+ students on its League City campus with its own athletic center. These four plus St. Clare (parish + school on one campus) and First Baptist Pasadena / FBCA (church + PreK-12 academy on one campus) are the largest roof footprints on the list.",
+   "Shared campuses: First Baptist Christian Academy (#4) sits on the same campus as First Baptist Church Pasadena (#3) — one roofing decision maker likely covers both. Same for St. Clare church (#21) and school (#22)."
+  ]
+ },
+ {
+  "n": "Clear Lake Christian School",
+  "t": "school",
+  "a": "Houston, Texas",
+  "ad": "14325 Crescent Landing Dr, Houston, TX 77062",
+  "c": "(281) 488-4883",
+  "l": "https://clcs.tv",
+  "s": "Private School · 14325 Crescent Landing Dr, Houston, TX 77062 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "New Hope Church — Pearland Campus",
+  "t": "church",
+  "a": "Pearland, Texas",
+  "ad": "3350 Manvel Rd, Pearland, TX 77584",
+  "c": "(281) 604-4000",
+  "l": "https://newhopechurch.tv",
+  "s": "Church · 3350 Manvel Rd, Pearland, TX 77584 · Commercial target: free roof inspection.",
+  "f": [
+   "Multi-campus churches: Life Church (#5, #6) is one organization with campuses in League City and Pasadena; the (713) 910-1911 number is the church's published main number. New Hope Church (#24) also runs a 288 Campus (3640 County Rd 58, Manvel) and a Friendswood Campus (108 W Edgewood Dr, Friendswood) under the same (281) 604-4000 number. Faith Family Church (#10) also has a League City campus meeting at Clear Falls High School (no owned building there yet) and a La Porte campus meeting at a school — only the Baytown campus is an owned facility."
+  ]
+ },
+ {
+  "n": "First Baptist Church Pearland",
+  "t": "church",
+  "a": "Pearland, Texas",
+  "ad": "3005 Pearland Pkwy, Pearland, TX 77581",
+  "c": "(281) 997-9000",
+  "l": "https://fbcpearland.org",
+  "s": "Church · 3005 Pearland Pkwy, Pearland, TX 77581 · Commercial target: free roof inspection.",
+  "f": [
+   "Address discrepancies to verify: First Baptist Pearland appears at both 3005 Pearland Pkwy (current main campus per the church's listings) and 4201 Broadway St (older listings, phone (281) 485-1491) — likely a relocation; verify. First Baptist Friendswood's campus spans 209 S Friendswood Dr and buildings on E Heritage Dr (111 E Heritage Dr / 202 E Heritage Dr Family Life Center) — same campus complex."
+  ]
+ },
+ {
+  "n": "First Baptist Church Friendswood",
+  "t": "church",
+  "a": "Friendswood, Texas",
+  "ad": "209 S Friendswood Dr, Friendswood, TX 77546",
+  "c": "(281) 482-7573",
+  "l": "https://firstbaptistfriendswood.org",
+  "s": "Church · 209 S Friendswood Dr, Friendswood, TX 77546 · Commercial target: free roof inspection.",
+  "f": [
+   "Address discrepancies to verify: First Baptist Pearland appears at both 3005 Pearland Pkwy (current main campus per the church's listings) and 4201 Broadway St (older listings, phone (281) 485-1491) — likely a relocation; verify. First Baptist Friendswood's campus spans 209 S Friendswood Dr and buildings on E Heritage Dr (111 E Heritage Dr / 202 E Heritage Dr Family Life Center) — same campus complex."
+  ]
+ },
+ {
+  "n": "Tigerhawk Logistics (Baytown hub, 325,000 SF warehouse)",
+  "t": "warehouse",
+  "a": "Baytown, Texas",
+  "ad": "4838 Borusan Rd, Ste. 400, Baytown, TX 77523",
+  "c": "(832) 429-3100",
+  "l": "https://tigerhawklogistics.com",
+  "s": "Warehouse/Industrial & Logistics · 4838 Borusan Rd, Ste. 400, Baytown, TX 77523 · Commercial target: free roof inspection.",
+  "f": [
+   "Tigerhawk Logistics Pasadena phone ((713) 545-7993) comes from third-party directory listings (transplo.com / transport10.com), not from Tigerhawk's own site; the company's own site lists only the Baytown HQ number, (832) 429-3100. Verify before outreach. Tigerhawk's large warehouse (325,000 SF, \"Big Cat\") is the Baytown site; its Pasadena site was described in older posts as an 85,000 SF warehouse, but the current public listing for Pasadena is an office suite address."
+  ]
+ },
+ {
+  "n": "Tigerhawk Logistics (Pasadena office)",
+  "t": "warehouse",
+  "a": "Pasadena, Texas",
+  "ad": "1485 East Sam Houston Pkwy S, #140, Pasadena, TX 77503",
+  "c": "(713) 545-7993",
+  "l": "https://tigerhawklogistics.com",
+  "s": "Warehouse/Industrial & Logistics · 1485 East Sam Houston Pkwy S, #140, Pasadena, TX 77503 · Commercial target: free roof inspection.",
+  "f": [
+   "Tigerhawk Logistics Pasadena phone ((713) 545-7993) comes from third-party directory listings (transplo.com / transport10.com), not from Tigerhawk's own site; the company's own site lists only the Baytown HQ number, (832) 429-3100. Verify before outreach. Tigerhawk's large warehouse (325,000 SF, \"Big Cat\") is the Baytown site; its Pasadena site was described in older posts as an 85,000 SF warehouse, but the current public listing for Pasadena is an office suite address."
+  ]
+ },
+ {
+  "n": "Prologis Bayport DC III (Bayport North Industrial Park, 562,000+ SF)",
+  "t": "warehouse",
+  "a": "Pasadena, Texas",
+  "ad": "4330 Underwood Rd, Pasadena, TX 77507",
+  "c": "",
+  "l": "",
+  "s": "Warehouse/Industrial & Logistics · 4330 Underwood Rd, Pasadena, TX 77507 · Commercial target: free roof inspection.",
+  "f": [
+   "Industrial parks vs. operators: Prologis Bayport DC III, CenterPoint's Pasadena Freeway building, Baytown Intermodal Center, and the Alterra IOS site are landlord/owner-operated properties (the decision-makers for roofing are the property owners/managers, e.g., Prologis and CenterPoint Properties), not single-tenant businesses. No direct phone numbers are publicly listed for these specific properties; contact would go through the owner's corporate/leasing channels. LoopNet lists Prologis Bayport DC III at 4330 Underwood Rd with major nearby occupiers including Katoen Natie USA, Home Depot Distribution, and Ravago Americas in the Bayport area."
+  ]
+ },
+ {
+  "n": "CenterPoint Properties (Pasadena Freeway building, 601,261 SF)",
+  "t": "warehouse",
+  "a": "Pasadena, Texas",
+  "ad": "3507 Pasadena Freeway, Pasadena, TX (ZIP not listed)",
+  "c": "",
+  "l": "https://centerpoint.com",
+  "s": "Warehouse/Industrial & Logistics · 3507 Pasadena Freeway, Pasadena, TX (ZIP not listed) · Commercial target: free roof inspection.",
+  "f": [
+   "Industrial parks vs. operators: Prologis Bayport DC III, CenterPoint's Pasadena Freeway building, Baytown Intermodal Center, and the Alterra IOS site are landlord/owner-operated properties (the decision-makers for roofing are the property owners/managers, e.g., Prologis and CenterPoint Properties), not single-tenant businesses. No direct phone numbers are publicly listed for these specific properties; contact would go through the owner's corporate/leasing channels. LoopNet lists Prologis Bayport DC III at 4330 Underwood Rd with major nearby occupiers including Katoen Natie USA, Home Depot Distribution, and Ravago Americas in the Bayport area."
+  ]
+ },
+ {
+  "n": "Baytown Intermodal Center (Cedar Port Industrial Park, 1.2M SF, 4 buildings)",
+  "t": "warehouse",
+  "a": "Baytown, Texas",
+  "ad": "Cedar Port Industrial Park, Baytown, TX 77523 (street address not listed)",
+  "c": "",
+  "l": "https://centerpoint.com",
+  "s": "Warehouse/Industrial & Logistics · Cedar Port Industrial Park, Baytown, TX 77523 (street address not listed) · Commercial target: free roof inspection.",
+  "f": [
+   "ZIP codes: Several source listings (especially hotels and Baytown dealerships along I-10/East Fwy) showed the street address and city but no ZIP. ZIPs were only written where the source listing itself stated them; otherwise marked \"ZIP not listed\" rather than inferred.",
+   "Tigerhawk Logistics Pasadena phone ((713) 545-7993) comes from third-party directory listings (transplo.com / transport10.com), not from Tigerhawk's own site; the company's own site lists only the Baytown HQ number, (832) 429-3100. Verify before outreach. Tigerhawk's large warehouse (325,000 SF, \"Big Cat\") is the Baytown site; its Pasadena site was described in older posts as an 85,000 SF warehouse, but the current public listing for Pasadena is an office suite address.",
+   "Community Honda phone discrepancy: Two listings for the same 5700 I-10 East Fwy, Baytown location showed different numbers — (346) 517-1920 under \"Community Honda\" and (281) 837-3686 under a generic \"Honda\" listing, both pointing to mycommunityhonda.com. The (346) number is used in the table; verify on the dealer site before calling."
+  ]
+ },
+ {
+  "n": "Alterra IOS (industrial outdoor storage / warehouse site)",
+  "t": "warehouse",
+  "a": "Pasadena, Texas",
+  "ad": "5100 Underwood Rd, Pasadena, TX (ZIP not listed)",
+  "c": "",
+  "l": "",
+  "s": "Warehouse/Industrial & Logistics · 5100 Underwood Rd, Pasadena, TX (ZIP not listed) · Commercial target: free roof inspection.",
+  "f": [
+   "Industrial parks vs. operators: Prologis Bayport DC III, CenterPoint's Pasadena Freeway building, Baytown Intermodal Center, and the Alterra IOS site are landlord/owner-operated properties (the decision-makers for roofing are the property owners/managers, e.g., Prologis and CenterPoint Properties), not single-tenant businesses. No direct phone numbers are publicly listed for these specific properties; contact would go through the owner's corporate/leasing channels. LoopNet lists Prologis Bayport DC III at 4330 Underwood Rd with major nearby occupiers including Katoen Natie USA, Home Depot Distribution, and Ravago Americas in the Bayport area."
+  ]
+ },
+ {
+  "n": "Jumbo Storage and Parking",
+  "t": "self_storage",
+  "a": "Pasadena, Texas",
+  "ad": "4931 Allen-Genoa Rd, Pasadena, TX (ZIP not listed)",
+  "c": "(832) 504-0718",
+  "l": "https://safesecurestored.com",
+  "s": "Self-Storage · 4931 Allen-Genoa Rd, Pasadena, TX (ZIP not listed) · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Storage Corral",
+  "t": "self_storage",
+  "a": "Pasadena, Texas",
+  "ad": "3655 Burke Rd, Pasadena, TX 77504",
+  "c": "(713) 947-1111",
+  "l": "",
+  "s": "Self-Storage · 3655 Burke Rd, Pasadena, TX 77504 · Commercial target: free roof inspection.",
+  "f": [
+   "Storage chains: Public Storage, Extra Space, and CubeSmart entries are the specific local facilities in the territory (per the task instruction), not national HQs. Some chain facility phone numbers are only published through the chains' own location pages; where only third-party aggregator call-center numbers appeared (e.g., storageunits.com's (888) number), the phone is marked \"not listed\" to avoid recording an aggregator's number as the facility's."
+  ]
+ },
+ {
+  "n": "Candelaria's Boat & RV Storage",
+  "t": "self_storage",
+  "a": "Pasadena, Texas",
+  "ad": "916 Vista Ave, Pasadena, TX 77504",
+  "c": "(713) 962-6279",
+  "l": "",
+  "s": "Self-Storage · 916 Vista Ave, Pasadena, TX 77504 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Public Storage — Baytown (Garth Rd)",
+  "t": "self_storage",
+  "a": "Baytown, Texas",
+  "ad": "8302 Garth Rd, Baytown, TX 77521",
+  "c": "(832) 572-5074",
+  "l": "https://publicstorage.com",
+  "s": "Self-Storage · 8302 Garth Rd, Baytown, TX 77521 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Extra Space Storage — Baytown (Garth Rd, site 6403)",
+  "t": "self_storage",
+  "a": "Baytown, Texas",
+  "ad": "3412 Garth Rd, Baytown, TX 77521",
+  "c": "",
+  "l": "https://extraspace.com",
+  "s": "Self-Storage · 3412 Garth Rd, Baytown, TX 77521 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "CubeSmart Self Storage — Baytown (Ward Rd)",
+  "t": "self_storage",
+  "a": "Baytown, Texas",
+  "ad": "2020 Ward Rd, Baytown, TX 77520",
+  "c": "",
+  "l": "https://cubesmart.com",
+  "s": "Self-Storage · 2020 Ward Rd, Baytown, TX 77520 · Commercial target: free roof inspection.",
+  "f": [
+   "Storage chains: Public Storage, Extra Space, and CubeSmart entries are the specific local facilities in the territory (per the task instruction), not national HQs. Some chain facility phone numbers are only published through the chains' own location pages; where only third-party aggregator call-center numbers appeared (e.g., storageunits.com's (888) number), the phone is marked \"not listed\" to avoid recording an aggregator's number as the facility's."
+  ]
+ },
+ {
+  "n": "Public Storage — League City (Egret Bay)",
+  "t": "self_storage",
+  "a": "League City, Texas",
+  "ad": "1440 S Egret Bay Blvd, League City, TX 77573",
+  "c": "(832) 781-2563",
+  "l": "https://publicstorage.com",
+  "s": "Self-Storage · 1440 S Egret Bay Blvd, League City, TX 77573 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Extra Space Storage — League City (Marina Bay Dr, site 3164)",
+  "t": "self_storage",
+  "a": "League City, Texas",
+  "ad": "2410 Marina Bay Dr, League City, TX 77573",
+  "c": "(281) 338-1283",
+  "l": "https://extraspace.com",
+  "s": "Self-Storage · 2410 Marina Bay Dr, League City, TX 77573 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "CubeSmart Self Storage — Pearland (Broadway St)",
+  "t": "self_storage",
+  "a": "Pearland, Texas",
+  "ad": "10401 Broadway St, Pearland, TX 77584",
+  "c": "",
+  "l": "https://cubesmart.com",
+  "s": "Self-Storage · 10401 Broadway St, Pearland, TX 77584 · Commercial target: free roof inspection.",
+  "f": [
+   "Storage chains: Public Storage, Extra Space, and CubeSmart entries are the specific local facilities in the territory (per the task instruction), not national HQs. Some chain facility phone numbers are only published through the chains' own location pages; where only third-party aggregator call-center numbers appeared (e.g., storageunits.com's (888) number), the phone is marked \"not listed\" to avoid recording an aggregator's number as the facility's."
+  ]
+ },
+ {
+  "n": "La Quinta Inn & Suites by Wyndham Deer Park",
+  "t": "hotel",
+  "a": "Deer Park, Texas",
+  "ad": "1400 East Blvd, Deer Park, TX (ZIP not listed)",
+  "c": "(281) 476-5300",
+  "l": "https://wyndhamhotels.com",
+  "s": "Hotel · 1400 East Blvd, Deer Park, TX (ZIP not listed) · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Comfort Suites Deer Park Pasadena",
+  "t": "hotel",
+  "a": "Deer Park, Texas",
+  "ad": "1501 Center St, Deer Park, TX (ZIP not listed)",
+  "c": "(281) 884-8087",
+  "l": "https://choicehotels.com",
+  "s": "Hotel · 1501 Center St, Deer Park, TX (ZIP not listed) · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Candlewood Suites Deer Park (IHG)",
+  "t": "hotel",
+  "a": "Deer Park, Texas",
+  "ad": "1300 East Blvd, Deer Park, TX (ZIP not listed)",
+  "c": "(281) 478-0200",
+  "l": "https://ihg.com",
+  "s": "Hotel · 1300 East Blvd, Deer Park, TX (ZIP not listed) · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Holiday Inn Express & Suites Deer Park (IHG)",
+  "t": "hotel",
+  "a": "Deer Park, Texas",
+  "ad": "201 W X St, Deer Park, TX (ZIP not listed)",
+  "c": "(281) 479-9888",
+  "l": "https://ihg.com",
+  "s": "Hotel · 201 W X St, Deer Park, TX (ZIP not listed) · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Hampton Inn Houston Deer Park Ship Area (Hilton)",
+  "t": "hotel",
+  "a": "Deer Park, Texas",
+  "ad": "1450 Center St, Deer Park, TX (ZIP not listed)",
+  "c": "(281) 930-9091",
+  "l": "https://hilton.com",
+  "s": "Hotel · 1450 Center St, Deer Park, TX (ZIP not listed) · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "SureStay by Best Western Deer Park",
+  "t": "hotel",
+  "a": "Deer Park, Texas",
+  "ad": "1401 Center St, Deer Park, TX (ZIP not listed)",
+  "c": "(281) 476-1900",
+  "l": "https://bestwestern.com",
+  "s": "Hotel · 1401 Center St, Deer Park, TX (ZIP not listed) · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Platinum Inn Pasadena / Deer Park Area",
+  "t": "hotel",
+  "a": "Pasadena, Texas",
+  "ad": "5321 Red Bluff Rd, Pasadena, TX (ZIP not listed)",
+  "c": "(281) 930-8800",
+  "l": "https://platinuminnpasadena.com",
+  "s": "Hotel · 5321 Red Bluff Rd, Pasadena, TX (ZIP not listed) · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Fairfield Inn & Suites by Marriott Houston Pasadena",
+  "t": "hotel",
+  "a": "Pasadena, Texas",
+  "ad": "3640 East Sam Houston Pkwy S, Pasadena, TX (ZIP not listed)",
+  "c": "(832) 664-8870",
+  "l": "https://marriott.com",
+  "s": "Hotel · 3640 East Sam Houston Pkwy S, Pasadena, TX (ZIP not listed) · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "La Quinta Inn & Suites by Wyndham Pasadena",
+  "t": "hotel",
+  "a": "Pasadena, Texas",
+  "ad": "3490 East Sam Houston Pkwy S, Pasadena, TX (ZIP not listed)",
+  "c": "(281) 606-2249",
+  "l": "https://wyndhamhotels.com",
+  "s": "Hotel · 3490 East Sam Houston Pkwy S, Pasadena, TX (ZIP not listed) · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "La Quinta Inn & Suites Pasadena North",
+  "t": "hotel",
+  "a": "Pasadena, Texas",
+  "ad": "2205 Pasadena Fwy, Pasadena, TX (ZIP not listed)",
+  "c": "(713) 475-2205",
+  "l": "https://wyndhamhotels.com",
+  "s": "Hotel · 2205 Pasadena Fwy, Pasadena, TX (ZIP not listed) · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Super 8 by Wyndham League City",
+  "t": "hotel",
+  "a": "League City, Texas",
+  "ad": "",
+  "c": "(281) 338-0800",
+  "l": "https://super8leaguecity.com",
+  "s": "Hotel · Address not listed · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Big Star Buick GMC",
+  "t": "dealership",
+  "a": "Baytown, Texas",
+  "ad": "4411 East Fwy, Baytown, TX (ZIP not listed)",
+  "c": "(281) 424-6500",
+  "l": "https://gmbaytown.com",
+  "s": "Car Dealership · 4411 East Fwy, Baytown, TX (ZIP not listed) · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Ron Craft Chevrolet",
+  "t": "dealership",
+  "a": "Baytown, Texas",
+  "ad": "4114 I-10, Baytown, TX (ZIP not listed)",
+  "c": "(832) 514-7294",
+  "l": "https://roncraftchevrolet.com",
+  "s": "Car Dealership · 4114 I-10, Baytown, TX (ZIP not listed) · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Bravo Nissan of Baytown",
+  "t": "dealership",
+  "a": "Baytown, Texas",
+  "ad": "5755 I-10, Baytown, TX (ZIP not listed)",
+  "c": "(281) 421-7442",
+  "l": "https://bravonissan.com",
+  "s": "Car Dealership · 5755 I-10, Baytown, TX (ZIP not listed) · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Community Toyota",
+  "t": "dealership",
+  "a": "Baytown, Texas",
+  "ad": "4701 I-10 East, Baytown, TX 77521",
+  "c": "(281) 549-2804",
+  "l": "https://communitytoyota.com",
+  "s": "Car Dealership · 4701 I-10 East, Baytown, TX 77521 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Community Honda",
+  "t": "dealership",
+  "a": "Baytown, Texas",
+  "ad": "5700 I-10, Baytown, TX (ZIP not listed)",
+  "c": "(346) 517-1920",
+  "l": "https://mycommunityhonda.com",
+  "s": "Car Dealership · 5700 I-10, Baytown, TX (ZIP not listed) · Commercial target: free roof inspection.",
+  "f": [
+   "Community Honda phone discrepancy: Two listings for the same 5700 I-10 East Fwy, Baytown location showed different numbers — (346) 517-1920 under \"Community Honda\" and (281) 837-3686 under a generic \"Honda\" listing, both pointing to mycommunityhonda.com. The (346) number is used in the table; verify on the dealer site before calling."
+  ]
+ },
+ {
+  "n": "King of Cars (Buy Here Pay Here)",
+  "t": "dealership",
+  "a": "Pasadena, Texas",
+  "ad": "3401 Spencer Hwy, Pasadena, TX 77504",
+  "c": "(713) 472-5464",
+  "l": "https://kingofcarstx.com",
+  "s": "Car Dealership · 3401 Spencer Hwy, Pasadena, TX 77504 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Mac Haik Toyota",
+  "t": "dealership",
+  "a": "League City, Texas",
+  "ad": "2112 Gulf Fwy S, League City, TX 77573",
+  "c": "(281) 338-9700",
+  "l": "https://machaiktoyota.com",
+  "s": "Car Dealership · 2112 Gulf Fwy S, League City, TX 77573 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Honda of Clear Lake",
+  "t": "dealership",
+  "a": "League City, Texas",
+  "ad": "2205 Gulf Freeway South, League City, TX 77573",
+  "c": "(281) 406-1853",
+  "l": "https://hondaofclearlake.com",
+  "s": "Car Dealership · 2205 Gulf Freeway South, League City, TX 77573 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Clear Lake Nissan",
+  "t": "dealership",
+  "a": "League City, Texas",
+  "ad": "2150 Gulf Freeway South, League City, TX 77573",
+  "c": "(281) 601-4617 (Sales)",
+  "l": "https://clearlakenissan.com",
+  "s": "Car Dealership · 2150 Gulf Freeway South, League City, TX 77573 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Pearland Town Center",
+  "t": "retail",
+  "a": "Pearland, Texas",
+  "ad": "11200 Broadway Street, Pearland, TX 77584",
+  "c": "713-340-0712",
+  "l": "https://www.pearlandtowncenter.com/",
+  "s": "Shopping center / retail property · CBL & Associates Properties / CBL Properties (manager; owner listed as CBL & Associates Properties and TIAA) · 11200 Broadway Street, Pearland, TX 77584 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Baybrook Mall",
+  "t": "retail",
+  "a": "Friendswood, Texas",
+  "ad": "500 Baybrook Mall Drive, Friendswood, TX 77546",
+  "c": "(281) 667-9100",
+  "l": "https://www.baybrookmall.com/en.html",
+  "s": "Shopping center / retail property · Brookfield Properties / GGP (site says \"part of GGP's portfolio\"; TDLR owner listings: Brookfield Properties / Baybrook Mall, LLC) · 500 Baybrook Mall Drive, Friendswood, TX 77546 · Commercial target: free roof inspection.",
+  "f": [
+   "Fidelis Realty Partners appears repeatedly (5 of 9 retail entries) — one relationship could cover Baybrook Square, Victory Lakes, San Jacinto Marketplace, Fairway Center III, and Clear Lake Marketplace.",
+   "Baybrook Mall city: the mall's own site gives a Friendswood, TX 77546 address; Wikipedia notes a Friendswood mailing address but Houston city limits near Clear Lake — verify jurisdiction if it matters."
+  ]
+ },
+ {
+  "n": "Baybrook Square",
+  "t": "retail",
+  "a": "Webster, Texas",
+  "ad": "1201-1441 West Bay Area Boulevard, Webster, TX 77598",
+  "c": "713-693-1407",
+  "l": "https://www.frpltd.com/properties/baybrook-square",
+  "s": "Shopping center / retail property · Fidelis Realty Partners (redeveloped by Fidelis) · 1201-1441 West Bay Area Boulevard, Webster, TX 77598 · Commercial target: free roof inspection.",
+  "f": [
+   "Fidelis Realty Partners appears repeatedly (5 of 9 retail entries) — one relationship could cover Baybrook Square, Victory Lakes, San Jacinto Marketplace, Fairway Center III, and Clear Lake Marketplace.",
+   "Baybrook Mall city: the mall's own site gives a Friendswood, TX 77546 address; Wikipedia notes a Friendswood mailing address but Houston city limits near Clear Lake — verify jurisdiction if it matters.",
+   "Victory Lakes address: Fidelis's directory gives 2860 Gulf Fwy S, League City, TX 77573 (used); PropertyShark listed 2520 Gulf Fwy South for the same center."
+  ]
+ },
+ {
+  "n": "Victory Lakes Town Center",
+  "t": "retail",
+  "a": "League City, Texas",
+  "ad": "2860 Gulf Fwy S, League City, TX 77573",
+  "c": "+1 713-693-1400",
+  "l": "https://www.frpltd.com/properties/victory-lakes-town-center/directory",
+  "s": "Shopping center / retail property · Fidelis Realty Partners · 2860 Gulf Fwy S, League City, TX 77573 · Commercial target: free roof inspection.",
+  "f": [
+   "Fidelis Realty Partners appears repeatedly (5 of 9 retail entries) — one relationship could cover Baybrook Square, Victory Lakes, San Jacinto Marketplace, Fairway Center III, and Clear Lake Marketplace.",
+   "Victory Lakes address: Fidelis's directory gives 2860 Gulf Fwy S, League City, TX 77573 (used); PropertyShark listed 2520 Gulf Fwy South for the same center."
+  ]
+ },
+ {
+  "n": "San Jacinto Marketplace",
+  "t": "retail",
+  "a": "Baytown, Texas",
+  "ad": "6611 Garth Road, Baytown, TX 77521",
+  "c": "713-623-6800",
+  "l": "https://www.frpltd.com/properties/san-jacinto-marketplace",
+  "s": "Shopping center / retail property · Fidelis Realty Partners / Fidelis Partners LLC (developer); owner of record listed as San Jacinto Retail Associates LLC · 6611 Garth Road, Baytown, TX 77521 · Commercial target: free roof inspection.",
+  "f": [
+   "Fidelis Realty Partners appears repeatedly (5 of 9 retail entries) — one relationship could cover Baybrook Square, Victory Lakes, San Jacinto Marketplace, Fairway Center III, and Clear Lake Marketplace.",
+   "Victory Lakes address: Fidelis's directory gives 2860 Gulf Fwy S, League City, TX 77573 (used); PropertyShark listed 2520 Gulf Fwy South for the same center.",
+   "San Jacinto Marketplace status: replaces the former San Jacinto Mall; sources indicate first store opened October 2026 with phases still building out into 2027 — partially open, not fully complete."
+  ]
+ },
+ {
+  "n": "Fairway Center III",
+  "t": "retail",
+  "a": "Pasadena, Texas",
+  "ad": "3931 Fairway Plaza Dr, Pasadena, TX 77505",
+  "c": "713-623-6800",
+  "l": "https://www.frpltd.com/properties/fairway-center-iii",
+  "s": "Shopping center / retail property · Fidelis Realty Partners · 3931 Fairway Plaza Dr, Pasadena, TX 77505 · Commercial target: free roof inspection.",
+  "f": [
+   "Fidelis Realty Partners appears repeatedly (5 of 9 retail entries) — one relationship could cover Baybrook Square, Victory Lakes, San Jacinto Marketplace, Fairway Center III, and Clear Lake Marketplace.",
+   "Victory Lakes address: Fidelis's directory gives 2860 Gulf Fwy S, League City, TX 77573 (used); PropertyShark listed 2520 Gulf Fwy South for the same center."
+  ]
+ },
+ {
+  "n": "Deer Park Station Shopping Center",
+  "t": "retail",
+  "a": "Deer Park, Texas",
+  "ad": "9001 Spencer Hwy, Deer Park, TX 77536",
+  "c": "+1 713-781-7111",
+  "l": "https://deer-park-station.com",
+  "s": "Shopping center / retail property · Weitzman (leasing contact; owner not listed in sources found) · 9001 Spencer Hwy, Deer Park, TX 77536 · Commercial target: free roof inspection.",
+  "f": [
+   "Deer Park Station: no owner publicly listed — only Weitzman as leasing contact. A LoopNet record cross-lists the same street address with a La Porte, TX 77571 ZIP; the listing title uses Deer Park, TX 77536 (used).",
+   "VIVERE Life Deer Park is also listed as \"Sodalis Deer Park\" at the same address."
+  ]
+ },
+ {
+  "n": "Kemah Boardwalk",
+  "t": "retail",
+  "a": "Kemah, Texas",
+  "ad": "215 Kipp Ave, Kemah, TX 77565",
+  "c": "(281) 535-8100",
+  "l": "http://www.kemahboardwalk.com/",
+  "s": "Shopping center / retail property · Landry's, Inc. / Landry's Restaurants (owned and operated by Landry's) · 215 Kipp Ave, Kemah, TX 77565 · Commercial target: free roof inspection.",
+  "f": [
+   "Kemah Boardwalk is a waterfront entertainment/dining district with retail shops, not a conventional mall or strip center. A second phone, (877) 285-3624, appears in some listings; the (281) 535-8100 from its own site/Google listing was used."
+  ]
+ },
+ {
+  "n": "Clear Lake Marketplace",
+  "t": "retail",
+  "a": "Houston, Texas",
+  "ad": "3501 Clear Lake City Blvd @ El Dorado Blvd, Houston, TX 77059",
+  "c": "+1 713-693-1400",
+  "l": "https://www.frpltd.com/properties/clear-lake-marketplace/directory",
+  "s": "Shopping center / retail property · Fidelis Realty Partners (owner listed as Fidelis Realty Partners in TDLR filing) · 3501 Clear Lake City Blvd @ El Dorado Blvd, Houston, TX 77059 · Commercial target: free roof inspection.",
+  "f": [
+   "Fidelis Realty Partners appears repeatedly (5 of 9 retail entries) — one relationship could cover Baybrook Square, Victory Lakes, San Jacinto Marketplace, Fairway Center III, and Clear Lake Marketplace.",
+   "Victory Lakes address: Fidelis's directory gives 2860 Gulf Fwy S, League City, TX 77573 (used); PropertyShark listed 2520 Gulf Fwy South for the same center."
+  ]
+ },
+ {
+  "n": "HCA Houston Healthcare Southeast (formerly Bayshore Medical Center)",
+  "t": "medical",
+  "a": "Pasadena, Texas",
+  "ad": "4000 Spencer Hwy, Pasadena, TX 77504",
+  "c": "(713) 359-2000",
+  "l": "https://hcahoustonhealthcare.com/locations/southeast",
+  "s": "Medical facility · 4000 Spencer Hwy, Pasadena, TX 77504 · Commercial target: free roof inspection.",
+  "f": [
+   "HCA Houston Healthcare Southeast: most current listings give (713) 359-2000 (used); older NPI listings for the same address show (713) 359-1000."
+  ]
+ },
+ {
+  "n": "CommonSpirit – St. Luke's Hospital – Pasadena (formerly St. Luke's Health – Patients Medical Center)",
+  "t": "medical",
+  "a": "Pasadena, Texas",
+  "ad": "4600 East Sam Houston Pkwy S, Pasadena, TX 77505",
+  "c": "(713) 948-7000",
+  "l": "https://www.commonspirit.org/find-a-location/commonspirit-stlukes-hospital-pasadena-1771",
+  "s": "Medical facility · 4600 East Sam Houston Pkwy S, Pasadena, TX 77505 · Commercial target: free roof inspection.",
+  "f": [
+   "Facility-specific Facebook pages were only confirmed for the two HCA hospitals; the other systems (Houston Methodist, Memorial Hermann, UTMB, CommonSpirit) only surfaced system-level pages."
+  ]
+ },
+ {
+  "n": "Houston Methodist Baytown Hospital",
+  "t": "medical",
+  "a": "Baytown, Texas",
+  "ad": "4401 Garth Rd, Baytown, TX 77521",
+  "c": "281.420.8600",
+  "l": "https://www.houstonmethodist.org/locations/baytown/",
+  "s": "Medical facility · 4401 Garth Rd, Baytown, TX 77521 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "HCA Houston Healthcare Clear Lake",
+  "t": "medical",
+  "a": "Webster, Texas",
+  "ad": "500 Medical Center Blvd, Webster, TX 77598",
+  "c": "281-332-2511",
+  "l": "https://www.hcahoustonhealthcare.com/locations/clear-lake",
+  "s": "Medical facility · 500 Medical Center Blvd, Webster, TX 77598 · Commercial target: free roof inspection.",
+  "f": [
+   "HCA Houston Healthcare Southeast: most current listings give (713) 359-2000 (used); older NPI listings for the same address show (713) 359-1000."
+  ]
+ },
+ {
+  "n": "UTMB Health Clear Lake Campus Hospital",
+  "t": "medical",
+  "a": "Webster, Texas",
+  "ad": "200 Blossom St, Webster, TX 77598",
+  "c": "(832) 632-6500",
+  "l": "https://www.utmbhealth.com/clc",
+  "s": "Medical facility · 200 Blossom St, Webster, TX 77598 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "UTMB Health League City Campus Hospital and Clinics",
+  "t": "medical",
+  "a": "League City, Texas",
+  "ad": "2240 Gulf Fwy S, League City, TX 77573",
+  "c": "(409) 772-1011",
+  "l": "http://www.utmbhealth.com/lcc",
+  "s": "Medical facility · 2240 Gulf Fwy S, League City, TX 77573 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Memorial Hermann Pearland Hospital",
+  "t": "medical",
+  "a": "Pearland, Texas",
+  "ad": "16100 South Fwy, Pearland, TX 77584",
+  "c": "(713) 413-5000",
+  "l": "https://memorialhermann.org/locations/pearland",
+  "s": "Medical facility · 16100 South Fwy, Pearland, TX 77584 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Houston Methodist Clear Lake Hospital",
+  "t": "medical",
+  "a": "Nassau Bay, Texas",
+  "ad": "18300 Houston Methodist Dr, Nassau Bay, TX 77058",
+  "c": "281.523.2000",
+  "l": "https://www.houstonmethodist.org/locations/clear-lake/",
+  "s": "Medical facility · 18300 Houston Methodist Dr, Nassau Bay, TX 77058 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Memorial Hermann Southeast Hospital",
+  "t": "medical",
+  "a": "Houston, Texas",
+  "ad": "11800 Astoria Blvd, Houston, TX 77089",
+  "c": "(281) 929-6100",
+  "l": "https://memorialhermann.org/locations/southeast",
+  "s": "Medical facility · 11800 Astoria Blvd, Houston, TX 77089 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "The Reserve at Pasadena Assisted Living and Memory Care",
+  "t": "senior_living",
+  "a": "Pasadena, Texas",
+  "ad": "4004 Vista Rd, Pasadena, TX 77504",
+  "c": "(713) 424-4597",
+  "l": "https://reserveatpasadena.com/",
+  "s": "Senior living facility · Tarantino Properties, Inc. · 4004 Vista Rd, Pasadena, TX 77504 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "The Waterford at Baytown",
+  "t": "senior_living",
+  "a": "Baytown, Texas",
+  "ad": "901 W Baker Rd, Baytown, TX 77521",
+  "c": "(346) 263-0772",
+  "l": "https://www.sonidaseniorliving.com/community/the-waterford-at-baytown/",
+  "s": "Senior living facility · Sonida Senior Living · 901 W Baker Rd, Baytown, TX 77521 · Commercial target: free roof inspection.",
+  "f": [
+   "The Waterford at Baytown phone: Sonida's website lists (346) 263-0772 (used); a directory listing showed +1 346-263-0747. Verify by phone."
+  ]
+ },
+ {
+  "n": "Parsons House La Porte",
+  "t": "senior_living",
+  "a": "La Porte, Texas",
+  "ad": "8727 Fairmont Pkwy, La Porte, TX 77571",
+  "c": "(281) 478-0000",
+  "l": "https://www.parsonshouselaporte.com/",
+  "s": "Senior living facility · Parsons Group LLC · 8727 Fairmont Pkwy, La Porte, TX 77571 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "VIVERE Life Deer Park (Sodalis Deer Park)",
+  "t": "senior_living",
+  "a": "Deer Park, Texas",
+  "ad": "2000 East Blvd, Deer Park, TX 77536",
+  "c": "(281) 271-3286",
+  "l": "https://viveredeerpark.com/",
+  "s": "Senior living facility · Sodalis Senior Living · 2000 East Blvd, Deer Park, TX 77536 · Commercial target: free roof inspection.",
+  "f": [
+   "VIVERE Life Deer Park is also listed as \"Sodalis Deer Park\" at the same address."
+  ]
+ },
+ {
+  "n": "Brookdale Pearland",
+  "t": "senior_living",
+  "a": "Pearland, Texas",
+  "ad": "2121 Scarsdale Blvd, Pearland, TX 77581",
+  "c": "(281) 464-8740",
+  "l": "https://www.brookdale.com/en/communities/brookdale-pearland.html?cid=yext",
+  "s": "Senior living facility · Brookdale Senior Living Inc. · 2121 Scarsdale Blvd, Pearland, TX 77581 · Commercial target: free roof inspection.",
+  "f": [
+   "Waterford and Brookdale Facebook links in the table are verbatim post URLs under those Pages' handles — they confirm a Facebook presence but are not verified Page home URLs."
+  ]
+ },
+ {
+  "n": "The Delaney at South Shore",
+  "t": "senior_living",
+  "a": "League City, Texas",
+  "ad": "2605 Marina Bay Dr, League City, TX 77573",
+  "c": "(281) 724-4057",
+  "l": "https://thedelaneyatsouthshore.com/",
+  "s": "Senior living facility · Life Care Services · 2605 Marina Bay Dr, League City, TX 77573 · Commercial target: free roof inspection.",
+  "f": [
+   "The Delaney at South Shore phone: its own website lists (281) 724-4057 (used); other directories show (281) 823-8129, (281) 399-4313, and (281) 973-0196."
+  ]
+ },
+ {
+  "n": "The Crossings Retirement Community",
+  "t": "senior_living",
+  "a": "League City, Texas",
+  "ad": "255 N Egret Bay Blvd, League City, TX 77573",
+  "c": "(281) 525-4320",
+  "l": "https://www.mrcthecrossings.org/",
+  "s": "Senior living facility · Methodist Retirement Communities (MRC) · 255 N Egret Bay Blvd, League City, TX 77573 · Commercial target: free roof inspection.",
+  "f": [
+   "Houston Methodist Clear Lake (Nassau Bay): address appears as both 18300 Houston Methodist Dr and 18300 St John Drive — same campus. Hospital site lists 281.523.2000 (used); CMS-derived listings show (281) 333-5503.",
+   "Facility-specific Facebook pages were only confirmed for the two HCA hospitals; the other systems (Houston Methodist, Memorial Hermann, UTMB, CommonSpirit) only surfaced system-level pages."
+  ]
+ },
+ {
+  "n": "Discovery Village Clear Lake",
+  "t": "senior_living",
+  "a": "Webster, Texas",
+  "ad": "14520 Old Galveston Road / 14520 Highway 3, Webster, TX 77598",
+  "c": "(281) 488-0762",
+  "l": "https://discoveryvillageclearlake.seniorlivingnearme.com/",
+  "s": "Senior living facility · Discovery Senior Living · 14520 Old Galveston Road / 14520 Highway 3, Webster, TX 77598 · Commercial target: free roof inspection.",
+  "f": [
+   "Discovery Village Clear Lake address: listed variously as 14520 State Hwy 3, 14520 Highway 3, 14520 Galveston Rd, and 14520 Old Galveston Road, Webster, TX 77598 — same site, street naming varies by source."
+  ]
+ },
+ {
+  "n": "Morada Friendswood",
+  "t": "senior_living",
+  "a": "Friendswood, Texas",
+  "ad": "1310 S Friendswood Dr, Friendswood, TX 77546",
+  "c": "(281) 648-5454",
+  "l": "https://moradafriendswood.seniorlivingnearme.com/",
+  "s": "Senior living facility · Discovery Senior Living · 1310 S Friendswood Dr, Friendswood, TX 77546 · Commercial target: free roof inspection.",
+  "f": [
+   "Discovery Village Clear Lake address: listed variously as 14520 State Hwy 3, 14520 Highway 3, 14520 Galveston Rd, and 14520 Old Galveston Road, Webster, TX 77598 — same site, street naming varies by source."
+  ]
+ },
+ {
+  "n": "Triad Retail Construction, Inc.",
+  "t": "contractor",
+  "a": "Pearland, Texas",
+  "ad": "2206 Oday Rd, Pearland, TX 77581",
+  "c": "(281) 485-4700",
+  "l": "https://www.triadrc.com/",
+  "s": "General contractor · 2206 Oday Rd, Pearland, TX 77581 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Medders Construction",
+  "t": "contractor",
+  "a": "La Porte, Texas",
+  "ad": "311 S 16th St, La Porte, TX 77571",
+  "c": "(281) 930-1872",
+  "l": "http://www.meddersconstruction.com/",
+  "s": "General contractor · 311 S 16th St, La Porte, TX 77571 · Commercial target: free roof inspection.",
+  "f": [
+   "Medders Construction address: its own website lists 311 S. 16th Street, La Porte, TX 77571 (used); some directory/license listings show 402 S 16th St for the same phone. Its LinkedIn lists HQ as Willis, TX with La Porte as an additional location — La Porte presence confirmed, \"headquarters\" status partially verified."
+  ]
+ },
+ {
+  "n": "DSL Construction & Design",
+  "t": "contractor",
+  "a": "Pearland, Texas",
+  "ad": "5730 Brookside Road, Pearland, TX 77581",
+  "c": "(281) 485-6301",
+  "l": "https://dslgc.com/",
+  "s": "General contractor · 5730 Brookside Road, Pearland, TX 77581 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "R. L. Hart Construction, Inc.",
+  "t": "contractor",
+  "a": "Pasadena, Texas",
+  "ad": "900 Perla Rd, Pasadena, TX 77502",
+  "c": "(713) 946-9555",
+  "l": "https://www.rlhartconstruction.com",
+  "s": "General contractor · 900 Perla Rd, Pasadena, TX 77502 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Lucas Construction Co Inc",
+  "t": "contractor",
+  "a": "League City, Texas",
+  "ad": "551 League City Pkwy, League City, TX 77573",
+  "c": "(281) 316-9990",
+  "l": "http://www.lucasconst.com/",
+  "s": "General contractor · 551 League City Pkwy, League City, TX 77573 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "GS Welding & Construction",
+  "t": "contractor",
+  "a": "Baytown, Texas",
+  "ad": "1912 N Main St, Baytown, TX (ZIP not listed)",
+  "c": "(832) 695-6048",
+  "l": "http://gsweldingconstruction.com/",
+  "s": "General contractor · 1912 N Main St, Baytown, TX (ZIP not listed) · Commercial target: free roof inspection.",
+  "f": [
+   "GS Welding & Construction: public listing gave street address and city with no ZIP, so none is shown rather than guessed."
+  ]
+ },
+ {
+  "n": "Texas Top Notch Construction",
+  "t": "contractor",
+  "a": "Channelview, Texas",
+  "ad": "16023 E Freeway Service Rd Suite 2, Channelview, TX 77530",
+  "c": "(832) 694-3115",
+  "l": "https://www.texastopnotchconstruction.com/",
+  "s": "General contractor · 16023 E Freeway Service Rd Suite 2, Channelview, TX 77530 · Commercial target: free roof inspection.",
+  "f": [
+   "Texas Top Notch phone: its website/Google listing shows (832) 694-3115 (used); Owens Corning, Birdeye, and Chamber listings for the same address show (281) 691-2486."
+  ]
+ },
+ {
+  "n": "MDH Remodeling LLC",
+  "t": "contractor",
+  "a": "Pearland, Texas",
+  "ad": "4806 W Walnut St #300, Pearland, TX 77581",
+  "c": "(832) 521-4595",
+  "l": "https://mdhremodeling.com/",
+  "s": "General contractor · 4806 W Walnut St #300, Pearland, TX 77581 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Carpenters Logistics Center (tenant: Wesco Distribution)",
+  "t": "warehouse",
+  "a": "Channelview, Texas",
+  "ad": "15600 Carpenters Logistics Dr, Channelview, TX 77530",
+  "c": "",
+  "l": "https://carpenterslogisticscenter.com",
+  "s": "Industrial park / logistics warehouse (752,134 SF cross-dock) · 15600 Carpenters Logistics Dr, Channelview, TX 77530 · Commercial target: free roof inspection.",
+  "f": [
+   "Carpenters Logistics Center is owned/developed by Trammell Crow Company; Wesco Distribution leased ~376K SF (half the building) in late 2026. Roofing outreach would go through the property owner/manager, not the tenant."
+  ]
+ },
+ {
+  "n": "Fairfield Inn & Suites by Marriott Houston Channelview",
+  "t": "hotel",
+  "a": "Channelview, Texas",
+  "ad": "15822 East Fwy",
+  "c": "(281) 457-0000",
+  "l": "https://www.marriott.com/en-us/hotels/houcv-fairfield-inn-and-suites-houston-channelview/overview/",
+  "s": "Hotel · 15822 East Fwy · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Holiday Inn Houston East – Channelview",
+  "t": "hotel",
+  "a": "Channelview, Texas",
+  "ad": "16311 East Fwy",
+  "c": "(281) 864-7457",
+  "l": "https://www.ihg.com/holidayinn/hotels/us/en/channelview/housr/hoteldetail",
+  "s": "Hotel · 16311 East Fwy · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "La Quinta Inn & Suites by Wyndham Houston East at Sheldon Rd",
+  "t": "hotel",
+  "a": "Channelview, Texas",
+  "ad": "16211 East Fwy",
+  "c": "(281) 864-5293",
+  "l": "https://www.wyndhamhotels.com/laquinta/channelview-texas/la-quinta-houston-east-at-sheldon-rd",
+  "s": "Hotel · 16211 East Fwy · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Right Move Storage – Second Channelview Mini Storage",
+  "t": "self_storage",
+  "a": "Channelview, Texas",
+  "ad": "229 Dell Dale St, Channelview, TX 77530",
+  "c": "(281) 457-2689",
+  "l": "https://www.rightmovestorage.com/storage-units/texas/channelview/dell-dale-street",
+  "s": "Self-storage · 229 Dell Dale St, Channelview, TX 77530 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Channel View Mini Storage (Right Move Storage)",
+  "t": "self_storage",
+  "a": "Channelview, Texas",
+  "ad": "15701 East Fwy",
+  "c": "(281) 452-5151",
+  "l": "https://www.rightmovestorage.com/locations/east-freeway-service-road-channelview-tx-77530",
+  "s": "Self-storage · 15701 East Fwy · Commercial target: free roof inspection.",
+  "f": [
+   "Several large Ship Channel terminals (e.g., Kinder Morgan, Magellan) are heavy-industrial owner-operators; roofing work there typically runs through corporate facilities/maintenance procurement rather than the terminal phone number listed."
+  ]
+ },
+ {
+  "n": "Morrison Enterprise Storage",
+  "t": "self_storage",
+  "a": "Channelview, Texas",
+  "ad": "911 Becker St",
+  "c": "(281) 457-0586",
+  "l": "https://www.morrisonselfstorage.com/",
+  "s": "Self-storage / boat & RV storage · 911 Becker St · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Kinder Morgan – Galena Park Terminal",
+  "t": "warehouse",
+  "a": "Galena Park, Texas",
+  "ad": "906 Clinton Dr, Galena Park, TX 77547",
+  "c": "(713) 455-1231",
+  "l": "https://www.kindermorgan.com",
+  "s": "Petroleum terminal / industrial (452 acres, Houston Ship Channel) · 906 Clinton Dr, Galena Park, TX 77547 · Commercial target: free roof inspection.",
+  "f": [
+   "Several large Ship Channel terminals (e.g., Kinder Morgan, Magellan) are heavy-industrial owner-operators; roofing work there typically runs through corporate facilities/maintenance procurement rather than the terminal phone number listed."
+  ]
+ },
+ {
+  "n": "AllTrans Terminal Companies",
+  "t": "warehouse",
+  "a": "Galena Park, Texas",
+  "ad": "701 Philpot Dr, Galena Park, TX 77547",
+  "c": "(713) 673-3844",
+  "l": "http://www.alltranstc.com",
+  "s": "Rail terminal / trucking & logistics (33-acre railport) · 701 Philpot Dr, Galena Park, TX 77547 · Commercial target: free roof inspection.",
+  "f": [
+   "AllTrans Terminal Companies phone ((713) 673-3844) comes from a third-party trucking-carrier directory (QuoteFleet/FMCSA-style data), not the company's own site — verify before outreach. Its 701 Philpot Dr address is corroborated by RocketReach and the Union Pacific/Loup railport profile."
+  ]
+ },
+ {
+  "n": "Magellan Midstream – Galena Park Terminal",
+  "t": "warehouse",
+  "a": "Galena Park, Texas",
+  "ad": "",
+  "c": "",
+  "l": "",
+  "s": "Petroleum storage terminal · Address not listed · Commercial target: free roof inspection.",
+  "f": [
+   "Magellan Midstream Galena Park Terminal is confirmed as an operating bulk petroleum terminal in Galena Park via TCEQ filings, but no street address or phone was publicly listed in the sources found.",
+   "Several large Ship Channel terminals (e.g., Kinder Morgan, Magellan) are heavy-industrial owner-operators; roofing work there typically runs through corporate facilities/maintenance procurement rather than the terminal phone number listed."
+  ]
+ },
+ {
+  "n": "Katoen Natie Gulf Coast",
+  "t": "warehouse",
+  "a": "La Porte, Texas",
+  "ad": "10925 State Hwy 225, La Porte, TX 77571",
+  "c": "(281) 941-1003",
+  "l": "https://www.katoennatie.com",
+  "s": "3PL warehouse / polymers terminal (~1.1M SF Houston-area footprint) · 10925 State Hwy 225, La Porte, TX 77571 · Commercial target: free roof inspection.",
+  "f": [
+   "Katoen Natie Gulf Coast ZIP discrepancy: Port Houston's FTZ listing and most directories show 10925 SH 225, La Porte, TX 77571; FMCSA SAFER records show the same address with ZIP 77517. Phone (281) 941-1003 is from FMCSA records; Port Houston lists a contact line of 281-941-1035. Katoen Natie also operates additional La Porte-area warehouse sites (e.g., 11201 Hwy 225), so confirm the exact facility before a site visit."
+  ]
+ },
+ {
+  "n": "Overland Distribution",
+  "t": "warehouse",
+  "a": "La Porte, Texas",
+  "ad": "1701 S 16th St, Ste. B",
+  "c": "(713) 672-2464",
+  "l": "https://overlandexp.com/",
+  "s": "Warehousing / distribution · 1701 S 16th St, Ste. B · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Spencer 146 Industrial Park (Triten Real Estate Partners)",
+  "t": "warehouse",
+  "a": "La Porte, Texas",
+  "ad": "2497 Spencer Hwy, La Porte, TX 77571",
+  "c": "",
+  "l": "https://www.spencer146industrialpark.com",
+  "s": "Industrial park (crane-ready, 6 buildings; delivery 2027) · 2497 Spencer Hwy, La Porte, TX 77571 · Commercial target: free roof inspection.",
+  "f": [
+   "Spencer 146 Industrial Park is under construction with phased delivery starting July 2027 — a near-term prospect for new-construction roofing relationships (developer: Triten Real Estate Partners; leasing: Stream Realty Partners), not an existing-roof prospect yet."
+  ]
+ },
+ {
+  "n": "StorQuest Economy Self Storage (Extra Space)",
+  "t": "self_storage",
+  "a": "La Porte, Texas",
+  "ad": "10601 W Fairmont Pkwy",
+  "c": "(346) 523-2022",
+  "l": "https://www.extraspace.com/storage/facilities/us/texas/la_porte/6385/",
+  "s": "Self-storage · 10601 W Fairmont Pkwy · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Locktite Storage",
+  "t": "self_storage",
+  "a": "La Porte, Texas",
+  "ad": "2619 Underwood Rd",
+  "c": "(281) 471-5800",
+  "l": "",
+  "s": "Self-storage · 2619 Underwood Rd · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Spencer Mini Storage (My Place Self Storage)",
+  "t": "self_storage",
+  "a": "La Porte, Texas",
+  "ad": "11220 Spencer Hwy",
+  "c": "(281) 317-2111",
+  "l": "https://myplaceselfstorage.com/storage-locations/tx/la-porte/11220-spencer-hwy/",
+  "s": "Self-storage · 11220 Spencer Hwy · Commercial target: free roof inspection.",
+  "f": [
+   "Spencer 146 Industrial Park is under construction with phased delivery starting July 2027 — a near-term prospect for new-construction roofing relationships (developer: Triten Real Estate Partners; leasing: Stream Realty Partners), not an existing-roof prospect yet."
+  ]
+ },
+ {
+  "n": "Public Storage – La Porte",
+  "t": "self_storage",
+  "a": "La Porte, Texas",
+  "ad": "2915 N 23rd St",
+  "c": "(832) 781-2535",
+  "l": "https://www.publicstorage.com/self-storage-tx-la-porte/7317.html",
+  "s": "Self-storage · 2915 N 23rd St · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "La Porte Mini Storage (Portside Storage)",
+  "t": "self_storage",
+  "a": "La Porte, Texas",
+  "ad": "507 E Main St",
+  "c": "(281) 307-1111",
+  "l": "http://portsidestorage.com/",
+  "s": "Self-storage / boat & RV · 507 E Main St · Commercial target: free roof inspection.",
+  "f": [
+   "Katoen Natie Gulf Coast ZIP discrepancy: Port Houston's FTZ listing and most directories show 10925 SH 225, La Porte, TX 77571; FMCSA SAFER records show the same address with ZIP 77517. Phone (281) 941-1003 is from FMCSA records; Port Houston lists a contact line of 281-941-1035. Katoen Natie also operates additional La Porte-area warehouse sites (e.g., 11201 Hwy 225), so confirm the exact facility before a site visit."
+  ]
+ },
+ {
+  "n": "Hampton Inn & Suites La Porte",
+  "t": "hotel",
+  "a": "La Porte, Texas",
+  "ad": "1328 Highway 146 S, La Porte, TX 77571",
+  "c": "",
+  "l": "https://www.hilton.com/en/hotels/houlahx-hampton-suites-la-porte/",
+  "s": "Hotel · 1328 Highway 146 S, La Porte, TX 77571 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Houston Plating & Coatings LLC",
+  "t": "warehouse",
+  "a": "South Houston, Texas",
+  "ad": "1311 Georgia St, South Houston, TX 77587",
+  "c": "",
+  "l": "http://www.houstonplating.com",
+  "s": "Industrial plating/coatings plant · 1311 Georgia St, South Houston, TX 77587 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "South Houston Hydraulic",
+  "t": "warehouse",
+  "a": "South Houston, Texas",
+  "ad": "902 Houston Blvd, South Houston, TX 77587",
+  "c": "",
+  "l": "https://www.shhydraulic.com",
+  "s": "Oilfield services / industrial · 902 Houston Blvd, South Houston, TX 77587 · Commercial target: free roof inspection.",
+  "f": [
+   "Facebook / LinkedIn: Verified social URLs rarely surfaced in public search results, so this column is \"not listed\" almost everywhere rather than guessed. The one exception is South Houston Hydraulic, whose LinkedIn company page appeared directly in search results. A dedicated social-media pass (searching Facebook/Google Maps listings by name) would be needed to fill this column reliably.",
+   "Houston Plating & Coatings address discrepancy: ThomasNet lists 1311 Georgia St; RocketReach lists 1301 Georgia St, both South Houston, TX 77587. Same facility, one-digit street-number conflict — verify on the ground."
+  ]
+ },
+ {
+  "n": "Hilton Garden Inn Houston/Clear Lake NASA",
+  "t": "hotel",
+  "a": "Webster, Texas",
+  "ad": "750 W Texas Ave, Webster, TX 77598",
+  "c": "(281) 332-6284",
+  "l": "https://www.hilton.com/en/hotels/houwngi-hilton-garden-inn-houston-clear-lake-nasa/",
+  "s": "Hotel · 750 W Texas Ave, Webster, TX 77598 · Commercial target: free roof inspection.",
+  "f": [
+   "Hilton Houston NASA Clear Lake phone ((281) 333-9300) comes from Space Center Houston's official hotel listing rather than Hilton's own page (Hilton's page did not expose a direct property phone in search results). Note the property's ZIP (77058) is a Houston/Nassau Bay mailing ZIP."
+  ]
+ },
+ {
+  "n": "Hampton Inn & Suites Houston/Clear Lake–NASA Area",
+  "t": "hotel",
+  "a": "Webster, Texas",
+  "ad": "506 W Bay Area Blvd",
+  "c": "(281) 332-7952",
+  "l": "https://www.hilton.com/en/hotels/houhshx-hampton-suites-houston-clear-lake-nasa-area/",
+  "s": "Hotel · 506 W Bay Area Blvd · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Quality Inn & Suites Seabrook–NASA–Kemah",
+  "t": "hotel",
+  "a": "Seabrook, Texas",
+  "ad": "2720 NASA Pkwy",
+  "c": "(281) 694-4004",
+  "l": "https://www.choicehotels.com/texas/seabrook/quality-inn-hotels/txe29",
+  "s": "Hotel · 2720 NASA Pkwy · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Life Storage – Seabrook (Extra Space)",
+  "t": "self_storage",
+  "a": "Seabrook, Texas",
+  "ad": "3400 Bayport Blvd",
+  "c": "(281) 474-7077",
+  "l": "https://www.extraspace.com/storage/facilities/us/texas/seabrook/3159/",
+  "s": "Self-storage · 3400 Bayport Blvd · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Seabrook Storage on Highway 146",
+  "t": "self_storage",
+  "a": "Seabrook, Texas",
+  "ad": "3018 Bayport Blvd",
+  "c": "(281) 474-7233",
+  "l": "https://www.premiumspaces.com/storage-locations/tx/seabrook/3018-bayport-blvd",
+  "s": "Self-storage · 3018 Bayport Blvd · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Bosone's Warehouse and Storage",
+  "t": "warehouse",
+  "a": "Seabrook, Texas",
+  "ad": "2020 Repsdorph Rd",
+  "c": "(281) 326-7368",
+  "l": "",
+  "s": "Warehouse / storage · 2020 Repsdorph Rd · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "MarineMax Houston Marina",
+  "t": "marina",
+  "a": "Seabrook, Texas",
+  "ad": "3101 NASA Rd 1",
+  "c": "(832) 261-4840",
+  "l": "https://www.marinemax.com/marinas/houston",
+  "s": "Marina / boat dealership & service · 3101 NASA Rd 1 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Blue Dolphin Yachting Center",
+  "t": "marina",
+  "a": "Seabrook, Texas",
+  "ad": "500 Blue Dolphin Dr",
+  "c": "(281) 474-4450",
+  "l": "http://www.bluedolphinmarina.com/",
+  "s": "Marina · 500 Blue Dolphin Dr · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Boardwalk Inn",
+  "t": "hotel",
+  "a": "Kemah, Texas",
+  "ad": "8 Kemah Waterfront St",
+  "c": "(281) 334-9880",
+  "l": "https://www.kemahboardwalkinn.com/",
+  "s": "Hotel (58 rooms, at Kemah Boardwalk) · 8 Kemah Waterfront St · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Courtyard by Marriott Houston Kemah",
+  "t": "hotel",
+  "a": "Kemah, Texas",
+  "ad": "805 Harris Ave",
+  "c": "(281) 334-0003",
+  "l": "https://www.marriott.com/en-us/hotels/houck-courtyard-houston-kemah/overview/",
+  "s": "Hotel · 805 Harris Ave · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Marina Bay Storage, Marina & Professional Park",
+  "t": "self_storage",
+  "a": "Kemah, Texas",
+  "ad": "104 Twin Oaks Blvd",
+  "c": "(281) 334-8800",
+  "l": "https://marinabaystorage.net/",
+  "s": "Self-storage / marina / office park · 104 Twin Oaks Blvd · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Public Storage – Kemah",
+  "t": "self_storage",
+  "a": "Kemah, Texas",
+  "ad": "525 Cien Rd",
+  "c": "(832) 781-2660",
+  "l": "https://www.publicstorage.com/self-storage-tx-kemah/7595.html",
+  "s": "Self-storage · 525 Cien Rd · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Hilton Houston NASA Clear Lake",
+  "t": "hotel",
+  "a": "Nassau Bay, Texas",
+  "ad": "3000 E NASA Pkwy, Nassau Bay, TX 77058",
+  "c": "(281) 333-9300",
+  "l": "",
+  "s": "Hotel (242 rooms) · 3000 E NASA Pkwy, Nassau Bay, TX 77058 · Commercial target: free roof inspection.",
+  "f": [
+   "Hilton Houston NASA Clear Lake phone ((281) 333-9300) comes from Space Center Houston's official hotel listing rather than Hilton's own page (Hilton's page did not expose a direct property phone in search results). Note the property's ZIP (77058) is a Houston/Nassau Bay mailing ZIP."
+  ]
+ },
+ {
+  "n": "Courtyard by Marriott Houston NASA/Clear Lake",
+  "t": "hotel",
+  "a": "Nassau Bay, Texas",
+  "ad": "18100 Saturn Ln, Nassau Bay, TX 77058",
+  "c": "",
+  "l": "",
+  "s": "Hotel · 18100 Saturn Ln, Nassau Bay, TX 77058 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Friendswood Methodist Church",
+  "t": "church",
+  "a": "Friendswood, Texas",
+  "ad": "110 N Friendswood Dr, Friendswood, TX 77546",
+  "c": "(281) 482-7535",
+  "l": "http://www.friendswoodmethodist.org/",
+  "s": "Church (large campus) · 110 N Friendswood Dr, Friendswood, TX 77546 · Commercial target: free roof inspection.",
+  "f": [
+   "Friendswood City Center is likewise under construction (2027–2030 phases) — a pipeline prospect, not an existing building."
+  ]
+ },
+ {
+  "n": "Mary Queen Catholic Church",
+  "t": "church",
+  "a": "Friendswood, Texas",
+  "ad": "606 Cedarwood Dr, Friendswood, TX 77546",
+  "c": "(281) 482-1391",
+  "l": "http://www.maryqueencatholicchurch.org/",
+  "s": "Church (2,500+ registered families) · 606 Cedarwood Dr, Friendswood, TX 77546 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Hope Lutheran Church",
+  "t": "church",
+  "a": "Friendswood, Texas",
+  "ad": "1804 S Friendswood Dr, Friendswood, TX 77546",
+  "c": "",
+  "l": "",
+  "s": "Church · 1804 S Friendswood Dr, Friendswood, TX 77546 · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Public Storage – Friendswood",
+  "t": "self_storage",
+  "a": "Friendswood, Texas",
+  "ad": "3500 E FM 528 Rd",
+  "c": "(281) 816-9467",
+  "l": "https://www.publicstorage.com/self-storage-tx-friendswood/2353.html",
+  "s": "Self-storage · 3500 E FM 528 Rd · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Autumn Creek Village",
+  "t": "retail",
+  "a": "Friendswood, Texas",
+  "ad": "3141 FM 528 Rd",
+  "c": "(713) 781-7111",
+  "l": "http://www.autumncreekvillage.com/",
+  "s": "Shopping center (Kroger-anchored) · 3141 FM 528 Rd · Commercial target: free roof inspection.",
+  "f": []
+ },
+ {
+  "n": "Friendswood City Center (Tannos Development / Wolfgramm Capital)",
+  "t": "retail",
+  "a": "Friendswood, Texas",
+  "ad": "3801 FM 528, Friendswood, TX 77546",
+  "c": "",
+  "l": "",
+  "s": "Mixed-use development under construction (150K SF retail, hotel, 500-unit apartments) · 3801 FM 528, Friendswood, TX 77546 · Commercial target: free roof inspection.",
+  "f": [
+   "Friendswood City Center is likewise under construction (2027–2030 phases) — a pipeline prospect, not an existing building."
+  ]
+ }
+];
+
+function seedAo1Commercial() {
+  // Existing databases were seeded with the board's old name; upgrade just
+  // that row (a name José set himself later would not match the old one).
+  db.prepare("UPDATE boards SET name=?, tagline=? WHERE slug='ao1' AND name='AO1 Roofing Lead Board'")
+    .run('AO1 Commercial Lead Board', 'Commercial roofing · Houston East & Southeast');
+  const n = db.prepare("SELECT COUNT(*) c FROM leads WHERE board_slug='ao1'").get().c;
+  if (n > 0) return;
+  const insLead = db.prepare(`INSERT INTO leads (board_slug,name,summary,contact,link,profile_link,area,source,post_date,priority,type,placement,created_at)
+    VALUES ('ao1',?,?,?,?,?,?,'Commercial target list (Dec 28, 2026 sweep)','','normal',?,'staging',?)`);
+  const insNote = db.prepare('INSERT INTO notes (lead_id,author_name,text,created_at) VALUES (?,?,?,?)');
+  const now = new Date().toISOString();
+  db.exec('BEGIN');
+  try {
+    for (const t of AO1_TARGETS) {
+      const info = insLead.run(t.n, t.s, t.c, t.l, '', t.a, t.t, now);
+      for (const f of t.f) insNote.run(info.lastInsertRowid, 'Research sweep', f, now);
+    }
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  console.log(`Seeded AO1 staging with ${AO1_TARGETS.length} commercial targets.`);
+}
+
 /* ---------------- server ---------------- */
 seed();
+seedAo1Commercial();
 backfillAreas();
 const server = http.createServer(async (req, res) => {
   try {
