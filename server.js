@@ -49,6 +49,8 @@ CREATE TABLE IF NOT EXISTS grab_runs (
 try { db.exec('ALTER TABLE members ADD COLUMN blocked INTEGER DEFAULT 0'); } catch { /* already there */ }
 try { db.exec('ALTER TABLE members ADD COLUMN paused INTEGER DEFAULT 0'); } catch { /* already there */ }
 try { db.exec("ALTER TABLE leads ADD COLUMN type TEXT DEFAULT ''"); } catch { /* already there */ }
+try { db.exec('ALTER TABLE grab_runs ADD COLUMN step INTEGER'); } catch { /* already there */ }
+try { db.exec('ALTER TABLE grab_runs ADD COLUMN steps INTEGER'); } catch { /* already there */ }
 
 const BOARDS = [
   { slug: 'sovy',    name: 'Sovy Realty Lead Board',        tagline: 'Rentals & home buyers · Texas' },
@@ -284,9 +286,13 @@ function grabRunInfo(slug) {
   for (const r of rows) { const a = r.area || 'Area not listed'; counts[a] = (counts[a] || 0) + 1; }
   const byArea = Object.keys(counts).sort().map(area => ({ area, count: counts[area] }));
   const viewer = { memberId: null, isAdmin: false };
+  const step = run.step != null ? +run.step : null;
+  const steps = run.steps != null ? +run.steps : null;
+  const percent = (step != null && steps && steps > 0)
+    ? Math.max(0, Math.min(100, Math.round(step / steps * 100))) : null;
   return {
     run: { id: run.id, status: run.status, started_at: run.started_at, finished_at: run.finished_at,
-           status_line: run.status_line || '', area: run.area || '' },
+           status_line: run.status_line || '', area: run.area || '', step, steps, percent },
     stale: run.status === 'running' && (Date.now() - new Date(run.started_at).getTime() > GRAB_STALE_MS),
     total: rows.length, byArea,
     feed: rows.map(r => publicLead(r, viewer)),
@@ -629,7 +635,23 @@ async function api(req, res, slug, action) {
       const area = body.area !== undefined ? String(body.area).slice(0, 120) : (run.area || '');
       const lineIn = body.status_line !== undefined ? body.status_line : body.line;
       const line = lineIn !== undefined ? String(lineIn).slice(0, 300) : (run.status_line || '');
-      db.prepare('UPDATE grab_runs SET area=?, status_line=? WHERE id=?').run(area, line, run.id);
+      // Optional progress for the animated loading bar: step/steps, or percent
+      // on its own (stored as step out of 100). Omitted fields keep prior values.
+      let step = run.step != null ? +run.step : null;
+      let steps = run.steps != null ? +run.steps : null;
+      if (body.steps !== undefined && body.steps !== null && body.steps !== '') {
+        const n = parseInt(body.steps, 10);
+        if (!isNaN(n) && n > 0) steps = Math.min(10000, n);
+      }
+      if (body.step !== undefined && body.step !== null && body.step !== '') {
+        const n = parseInt(body.step, 10);
+        if (!isNaN(n)) step = Math.max(0, n);
+      } else if (body.percent !== undefined && body.percent !== null && body.percent !== '') {
+        const p = parseFloat(body.percent);
+        if (!isNaN(p)) { steps = 100; step = Math.max(0, Math.min(100, Math.round(p))); }
+      }
+      if (step != null && steps != null && step > steps) step = steps;
+      db.prepare('UPDATE grab_runs SET area=?, status_line=?, step=?, steps=? WHERE id=?').run(area, line, step, steps, run.id);
       return sendJson(res, 200, { ok: true });
     }
 
@@ -713,6 +735,21 @@ const PAGE = `<!DOCTYPE html>
   .pulse { display:inline-block; width:12px; height:12px; border-radius:50%; background:#2e9e4f; margin-right:9px;
            vertical-align:middle; animation:pl 1.2s ease-in-out infinite; }
   @keyframes pl { 0%,100% { opacity:1; transform:scale(1); } 50% { opacity:.35; transform:scale(.75); } }
+  .grabbar { height:16px; background:rgba(37,107,60,.16); border-radius:99px; overflow:hidden; margin:14px auto 2px; max-width:520px; }
+  .grabbar .fill { height:100%; background:#2e9e4f; border-radius:99px; transition:width .8s ease; position:relative; overflow:hidden; }
+  .grabbar .fill::after, #grabstrip .fill::after { content:''; position:absolute; inset:0;
+    background:repeating-linear-gradient(45deg, rgba(255,255,255,.30) 0 12px, rgba(255,255,255,0) 12px 24px);
+    background-size:34px 100%; animation:grabstripes 1s linear infinite; }
+  @keyframes grabstripes { from { background-position:0 0; } to { background-position:34px 0; } }
+  .grabbar.indet .fill { width:38% !important; animation:grabindet 1.4s ease-in-out infinite; }
+  @keyframes grabindet { 0% { margin-left:-38%; } 100% { margin-left:100%; } }
+  .grabbar.donebar { background:#e7d9c3; }
+  .grabbar.donebar .fill { transition:none; }
+  .grabbar.donebar .fill::after { animation:none; background:none; }
+  .grabpct { font-size:14px; margin:6px 0 0; }
+  #grabstrip { position:fixed; top:0; left:0; right:0; height:7px; z-index:60; background:rgba(37,107,60,.16); display:none; }
+  #grabstrip .fill { height:100%; background:#2e9e4f; transition:width .8s ease; position:relative; overflow:hidden; }
+  #grabstrip.indet .fill { width:38% !important; animation:grabindet 1.4s ease-in-out infinite; }
   .chip { display:inline-block; background:#f3e3c2; color:#7a3f16; border-radius:999px; padding:3px 11px;
           font-size:13px; font-weight:bold; margin:2px 3px 2px 0; }
   .feeditem { display:flex; gap:8px; align-items:baseline; flex-wrap:wrap; padding:9px 2px; border-bottom:1px dashed #e7d9c3; font-size:15px; }
@@ -729,6 +766,7 @@ const PAGE = `<!DOCTYPE html>
 const slug = location.pathname.split('/')[2];
 const qs = new URLSearchParams(location.search);
 let S = null;
+let grabPollOn = false;
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function api(action, body) {
@@ -836,7 +874,7 @@ function myLeadCard(l) {
 }
 function boardHtml() {
   const v = S.viewer;
-  let h = '<header class="top"><h1>' + esc(S.board.name) + '</h1><p class="tag">' + esc(S.board.tagline) + '</p>' +
+  let h = (v.isAdmin ? grabStripHtml() : '') + '<header class="top"><h1>' + esc(S.board.name) + '</h1><p class="tag">' + esc(S.board.tagline) + '</p>' +
     '<p class="muted">' + (v.isAdmin ? 'Back office · José' : 'Signed in as ' + esc(v.name)) +
     ' · <a href="#" id="logout">Sign out</a></p></header>';
   if (v.isAdmin) {
@@ -878,6 +916,38 @@ function fmtDuration(ms) {
   if (m < 60) return m + ' min ' + (s % 60) + ' sec';
   return Math.floor(m / 60) + ' h ' + (m % 60) + ' min';
 }
+function grabPct(run) {
+  if (!run || run.step == null || !run.steps) return null;
+  return Math.max(0, Math.min(100, Math.round(run.step / run.steps * 100)));
+}
+function grabBarHtml(run, isDone) {
+  if (isDone) return '<div class="grabbar donebar"><div class="fill" style="width:100%"></div></div>';
+  const pct = grabPct(run);
+  if (pct != null) {
+    return '<div class="grabbar"><div class="fill" style="width:' + pct + '%"></div></div>' +
+      '<p class="grabpct">Step ' + run.step + ' of ' + run.steps + ' · ' + pct + '%</p>';
+  }
+  return '<div class="grabbar indet"><div class="fill"></div></div>';
+}
+function grabStripHtml() {
+  const run = S.grab && S.grab.run;
+  if (!run || run.status !== 'running') return '<div id="grabstrip"></div>';
+  const pct = grabPct(run);
+  if (pct != null) return '<div id="grabstrip" style="display:block"><div class="fill" style="width:' + pct + '%"></div></div>';
+  return '<div id="grabstrip" class="indet" style="display:block"><div class="fill"></div></div>';
+}
+function paintGrabStrip() {
+  const el = $('grabstrip');
+  if (!el) return;
+  const run = S && S.grab && S.grab.run;
+  if (!run || run.status !== 'running') { el.style.display = 'none'; return; }
+  el.style.display = 'block';
+  let fill = el.firstElementChild;
+  if (!fill) { fill = document.createElement('div'); fill.className = 'fill'; el.appendChild(fill); }
+  const pct = grabPct(run);
+  if (pct != null) { el.classList.remove('indet'); fill.style.width = pct + '%'; }
+  else { fill.style.width = ''; el.classList.add('indet'); }
+}
 function liveGrabHtml() {
   const g = S.grab || { run: null, stale: false, total: 0, byArea: [], feed: [] };
   const run = g.run;
@@ -887,7 +957,7 @@ function liveGrabHtml() {
       '<p style="margin:6px 0 0">Started ' + new Date(run.started_at).toLocaleString() + ' · <span data-elapsed="' + esc(run.started_at) + '">0:00</span> in</p>' +
       (g.stale ? '<p style="margin:8px 0 0;font-weight:bold">⚠ This run has been open over 3 hours with no finish — it may be stale.</p>' : '') +
       '<p style="margin:8px 0 0;font-size:17px"><strong>' + esc(run.status_line || 'Sweeping…') + '</strong>' +
-      (run.area ? '<br>Now sweeping: <strong>' + esc(run.area) + '</strong>' : '') + '</p></div>';
+      (run.area ? '<br>Now sweeping: <strong>' + esc(run.area) + '</strong>' : '') + '</p>' + grabBarHtml(run, false) + '</div>';
     h += '<div class="card center"><p class="muted" style="margin:0 0 8px">Starting a fresh grab closes this run first.</p>' +
       '<div class="row" style="justify-content:center"><button class="btn-soft" id="grabfinish">Finish this grab</button>' +
       '<button class="btn-main" style="width:auto" id="grabstart">Start a fresh grab</button></div></div>';
@@ -895,7 +965,7 @@ function liveGrabHtml() {
     const dur = fmtDuration(new Date(run.finished_at) - new Date(run.started_at));
     h += '<div class="grabbanner done"><div class="big">LAST GRAB DONE ✓</div>' +
       '<p style="margin:6px 0 0">Ran ' + new Date(run.started_at).toLocaleString() + (dur ? ' · took ' + dur : '') + '</p>' +
-      '<p style="margin:6px 0 0;font-size:17px"><strong>' + g.total + ' lead' + (g.total === 1 ? '' : 's') + ' landed</strong></p></div>' +
+      '<p style="margin:6px 0 0;font-size:17px"><strong>' + g.total + ' lead' + (g.total === 1 ? '' : 's') + ' landed</strong></p>' + grabBarHtml(run, true) + '</div>' +
       '<div class="card center"><button class="btn-main" id="grabstart" style="width:auto;padding:13px 26px">Start a fresh grab</button>' +
       '<p class="muted" style="margin:8px 0 0">Flips this board to RUNNING, and new leads stream in here live as the sweep lands them.</p></div>';
   } else {
@@ -999,26 +1069,27 @@ function wireBoard() {
   document.querySelectorAll('[data-fu]').forEach(c => c.onchange = async () => { await api('set-followup', { id: +c.dataset.fu, followed_up: c.checked }); await load(); });
   document.querySelectorAll('[data-status]').forEach(sel => sel.onchange = async () => { await api('set-status', { id: +sel.dataset.status, status: sel.value }); await load(); });
   document.querySelectorAll('[data-note]').forEach(b => b.onclick = async () => { const inp = $('note-' + b.dataset.note); if (inp.value.trim()) { await api('add-note', { id: +b.dataset.note, text: inp.value }); await load(); } });
+  // One shared 3-second poller for the back office: keeps the top loading
+  // strip moving on every tab and refreshes the Live Grab tab while it is open.
+  if (S.viewer.isAdmin && !grabPollOn) {
+    grabPollOn = true;
+    setInterval(async () => {
+      try {
+        const r = await api('grab-state');
+        S.grab = r.grab;
+        paintGrabStrip();
+        const onBtn = document.querySelector('#tabs button.on');
+        if (onBtn && onBtn.dataset.tab === 'livegrab' && $('tabbody')) { $('tabbody').innerHTML = tabHtml('livegrab'); wireTab('livegrab'); }
+      } catch (e) { /* keep watching */ }
+    }, 3000);
+  }
   const tabs = $('tabs');
   if (tabs) {
-    let cur = 'board';
-    let liveTimer = null;
     const show = t => {
-      cur = t;
-      if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
       document.querySelectorAll('#tabs button').forEach(x => x.classList.toggle('on', x.dataset.tab === t));
       $('tabbody').innerHTML = t === 'board' ? '' : tabHtml(t);
       $('boardbody').style.display = t === 'board' ? '' : 'none';
       wireTab(t);
-      if (t === 'livegrab') {
-        liveTimer = setInterval(async () => {
-          try {
-            const r = await api('grab-state');
-            S.grab = r.grab;
-            if (cur === 'livegrab') { $('tabbody').innerHTML = tabHtml('livegrab'); wireTab('livegrab'); }
-          } catch (e) { /* keep watching */ }
-        }, 3000);
-      }
     };
     tabs.querySelectorAll('button').forEach(b => b.onclick = () => show(b.dataset.tab));
   }
