@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 `);
 try { db.exec('ALTER TABLE members ADD COLUMN blocked INTEGER DEFAULT 0'); } catch { /* already there */ }
 try { db.exec('ALTER TABLE members ADD COLUMN paused INTEGER DEFAULT 0'); } catch { /* already there */ }
+try { db.exec("ALTER TABLE leads ADD COLUMN type TEXT DEFAULT ''"); } catch { /* already there */ }
 
 const BOARDS = [
   { slug: 'sovy',    name: 'Sovy Realty Lead Board',        tagline: 'Rentals & home buyers · Texas' },
@@ -129,6 +130,18 @@ function extractContact(text) {
   return { summary: clean, contact };
 }
 
+/* Display type for the card's corner badge, derived from the lead text:
+   a buy with no rent/lease mention reads as a buyer, a new-home ask reads
+   as new home, everything else on these boards is a renter. */
+function deriveType(text) {
+  const t = String(text || '');
+  if (/\b(new home|new build|new construction)\b/i.test(t)) return 'new_home';
+  const buy = /\b(buy|buying|buyer|purchase|investor)\b/i.test(t);
+  const rent = /\b(rent|rental|renting|lease)\b/i.test(t);
+  if (buy && !rent) return 'buying';
+  return 'rental';
+}
+
 function parseBlock(block, defaultArea, defaultSource) {
   const lines = block.split('\n').map(l => l.trim()).filter(Boolean);
   if (!lines.length) return null;
@@ -156,6 +169,7 @@ function parseBlock(block, defaultArea, defaultSource) {
   return {
     name: name || 'Unknown', summary: ex.summary, contact: ex.contact, link, profile_link: profile,
     area: defaultArea || '', source: defaultSource || '', post_date: date, priority: pri,
+    type: deriveType(text),
   };
 }
 
@@ -198,8 +212,8 @@ function seedInner() {
     'texas-grab-marketplace.md': ['', 'Facebook Marketplace'],
     'texas-grab-looking-for-realtor.md': ['', 'Facebook group'],
   };
-  const insLead = db.prepare(`INSERT INTO leads (board_slug,name,summary,contact,link,profile_link,area,source,post_date,priority,placement,created_at)
-    VALUES ('sovy',?,?,?,?,?,?,?,?,?,'staging',?)`);
+  const insLead = db.prepare(`INSERT INTO leads (board_slug,name,summary,contact,link,profile_link,area,source,post_date,priority,type,placement,created_at)
+    VALUES ('sovy',?,?,?,?,?,?,?,?,?,?,'staging',?)`);
   let count = 0;
   for (const [file, [area, source]] of Object.entries(fileAreas)) {
     const fp = path.join(dir, file);
@@ -217,7 +231,7 @@ function seedInner() {
       const body = sec.replace(/^#{1,6}.*$/gm, '').replace(/^#.*$/gm, '');
       for (const lead of parseLeadList(body, secArea, source)) {
         insLead.run(lead.name, lead.summary, lead.contact, lead.link, lead.profile_link,
-          lead.area, lead.source, lead.post_date, lead.priority, new Date().toISOString());
+          lead.area, lead.source, lead.post_date, lead.priority, lead.type, new Date().toISOString());
         count++;
       }
     }
@@ -296,6 +310,8 @@ function publicLead(row, viewer) {
   const out = {
     id: row.id, name: row.name, summary: row.summary, link: row.link, area: row.area,
     source: row.source, post_date: row.post_date, priority: row.priority,
+    type: row.type || deriveType((row.name || '') + ' ' + (row.summary || '')),
+    created_at: row.created_at,
     placement: row.placement, status: row.status, followed_up: !!row.followed_up,
     claimed_by: row.claimed_by, offered_to: row.offered_to, offer_expires_at: row.offer_expires_at,
   };
@@ -404,8 +420,8 @@ async function api(req, res, slug, action) {
       if (needAdmin()) return;
       const leads = parseLeadList(String(body.text || ''), body.area || '', body.source || '');
       if (!leads.length) return sendJson(res, 400, { error: 'Could not read that lead.' });
-      const ins = db.prepare(`INSERT INTO leads (board_slug,name,summary,contact,link,profile_link,area,source,post_date,priority,placement,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,'staging',?)`);
-      for (const l of leads) ins.run(slug, l.name, l.summary, l.contact, l.link, l.profile_link, l.area, l.source, l.post_date, l.priority, new Date().toISOString());
+      const ins = db.prepare(`INSERT INTO leads (board_slug,name,summary,contact,link,profile_link,area,source,post_date,priority,type,placement,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,'staging',?)`);
+      for (const l of leads) ins.run(slug, l.name, l.summary, l.contact, l.link, l.profile_link, l.area, l.source, l.post_date, l.priority, l.type, new Date().toISOString());
       return sendJson(res, 200, { ok: true, added: leads.length });
     }
 
@@ -585,9 +601,18 @@ const PAGE = `<!DOCTYPE html>
   .pri { display:inline-block; background:#b3402a; color:#fff; border-radius:999px; padding:2px 9px; font-size:12px; margin-left:6px; }
   a.postlink { display:block; text-align:center; background:#7a3f16; color:#fff; text-decoration:none;
                padding:12px; border-radius:14px; margin-top:12px; font-size:16px; }
+  .cardtop { display:flex; justify-content:space-between; align-items:flex-start; gap:10px; }
+  .cardtop h3 { margin:0; flex:1; }
+  .typebadge { background:#eef0dd; color:#5d3410; border-radius:8px; padding:3px 9px; font-size:12px;
+               font-weight:bold; letter-spacing:.6px; text-transform:uppercase; white-space:nowrap; margin-top:2px; }
+  .meta { margin:2px 0 8px; }
+  a.btn-view { display:block; text-align:center; background:#ece7dd; color:#b3402a; text-decoration:none;
+               padding:12px; border-radius:14px; margin-top:10px; font-size:16px; font-weight:bold; }
+  .btn-wait { background:#efe3cd; color:#7a3f16; border-radius:12px; padding:12px; text-align:center;
+              margin-top:10px; font-size:15px; }
   button { font-family: inherit; cursor:pointer; border:none; border-radius:12px; padding:10px 16px; font-size:15px; }
   .btn-main { background:#7a3f16; color:#fff; width:100%; padding:13px; font-size:17px; }
-  .btn-grab { background:#2e7d4f; color:#fff; width:100%; padding:13px; font-size:17px; }
+  .btn-grab { background:#b3402a; color:#fff; width:100%; padding:13px; font-size:17px; margin-top:10px; }
   .btn-soft { background:#f3e3c2; color:#7a3f16; }
   .btn-danger { background:#b3402a; color:#fff; }
   .btn-small { padding:6px 11px; font-size:13px; border-radius:9px; }
@@ -633,6 +658,30 @@ async function load() {
   render();
 }
 function fmtDate(d) { return d ? new Date(d + 'T12:00:00').toLocaleDateString('en-US', { month:'short', day:'numeric', year:'numeric' }) : ''; }
+function fmtAdded(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return d.toLocaleDateString('en-US', { month:'short', day:'numeric' }) + ' · ' +
+         d.toLocaleTimeString('en-US', { hour:'numeric', minute:'2-digit' });
+}
+const TYPE_LABELS = { rental: 'RENTAL', buying: 'BUYING', new_home: 'NEW HOME' };
+function typeLabel(l) { return l.type ? (TYPE_LABELS[l.type] || String(l.type).toUpperCase().replace(/_/g, ' ')) : ''; }
+function metaLine(l) {
+  let m = '';
+  if (l.post_date) m = 'Posted ' + fmtDate(l.post_date) + (l.source ? ' on ' + esc(l.source) : '');
+  if (l.created_at) m += (m ? ' · ' : '') + 'Added ' + fmtAdded(l.created_at);
+  return m;
+}
+function cardHead(l) {
+  const tl = typeLabel(l);
+  let h = '<div class="cardtop"><h3>' + esc(l.name) + '</h3>' + (tl ? '<span class="typebadge">' + esc(tl) + '</span>' : '') + '</div>';
+  h += '<span class="loc">📍 ' + esc(l.area || 'Area not listed') + '</span>';
+  if (l.priority === 'high') h += '<span class="pri">Priority</span>';
+  const m = metaLine(l);
+  if (m) h += '<p class="muted meta">' + m + '</p>';
+  h += '<p>' + esc(l.summary) + '</p>';
+  return h;
+}
 function memberName(id) { const m = (S.members || []).find(x => x.id === id); return m ? m.name : ''; }
 
 function render() {
@@ -669,23 +718,20 @@ function wireLogin() {
   };
 }
 function leadCard(l, mine) {
-  let h = '<div class="card"><span class="loc">📍 ' + esc(l.area || 'Area not listed') + '</span>';
-  if (l.priority === 'high') h += '<span class="pri">Priority</span>';
-  h += '<h3>' + esc(l.name) + '</h3><p>' + esc(l.summary) + '</p>';
-  h += '<p class="muted">' + (l.post_date ? 'Posted ' + fmtDate(l.post_date) : '') + (l.source ? ' · ' + esc(l.source) : '') + '</p>';
+  let h = '<div class="card">' + cardHead(l);
   if (l.contact) h += '<p><strong>Contact:</strong> ' + esc(l.contact) + '</p>';
   if (!l.claimed_by && !mine) {
     if (l.offered_to && S.viewer.memberId && l.offered_to !== S.viewer.memberId) {
-      h += '<p class="muted">Being offered to ' + esc(memberName(l.offered_to) || 'another member') + ' first. <span class="count" data-exp="' + l.offer_expires_at + '"></span></p>';
+      h += '<div class="btn-wait">Offered to ' + esc(memberName(l.offered_to) || 'another member') + ' first · <span class="count" data-exp="' + l.offer_expires_at + '"></span></div>';
     } else if (l.offered_to === S.viewer.memberId && l.offer_expires_at) {
-      h += '<p><strong>Your turn first.</strong> <span class="count" data-exp="' + l.offer_expires_at + '"></span></p><div class="bar"><div data-bar="' + l.offer_expires_at + '"></div></div>';
+      h += '<p style="margin-bottom:0"><strong>Your turn first.</strong> <span class="count" data-exp="' + l.offer_expires_at + '"></span></p><div class="bar"><div data-bar="' + l.offer_expires_at + '"></div></div>';
     }
     if (!S.viewer.isAdmin) h += '<button class="btn-grab" data-grab="' + l.id + '">Grab this lead</button>';
   }
   if (l.claimed_by) {
     h += '<p class="muted">Grabbed by ' + (mine ? 'you' : esc(memberName(l.claimed_by) || 'a member')) + '</p>';
   }
-  if (l.link) h += '<a class="postlink" href="' + esc(l.link) + '" target="_blank" rel="noopener">Open the original post</a>';
+  if (l.link) h += '<a class="btn-view" href="' + esc(l.link) + '" target="_blank" rel="noopener">🔗 View the lead</a>';
   h += '</div>';
   return h;
 }
@@ -746,11 +792,11 @@ function tabHtml(tab) {
       '<button class="btn-main" id="addbtn">Add to staging</button></div>';
     h += '<h2 class="sect">Staging (' + S.staging.length + ')</h2><p class="muted">These are not live yet. Hit Assign to push a lead onto the board and start its round robin.</p>';
     for (const l of S.staging) {
-      h += '<div class="card"><span class="loc">📍 ' + esc(l.area || 'Area not listed') + '</span><h3>' + esc(l.name) + '</h3><p>' + esc(l.summary) + '</p>' +
-        '<p class="muted">' + (l.post_date ? 'Posted ' + fmtDate(l.post_date) : '') + (l.contact ? ' · Contact: ' + esc(l.contact) : '') + '</p>' +
-        '<div class="row"><button class="btn-grab" style="width:auto" data-assign="' + l.id + '">Assign</button>' +
+      h += '<div class="card">' + cardHead(l) +
+        (l.contact ? '<p><strong>Contact:</strong> ' + esc(l.contact) + '</p>' : '') +
+        '<div class="row"><button class="btn-grab" style="width:auto;margin-top:0" data-assign="' + l.id + '">Assign</button>' +
         '<button class="btn-danger btn-small" data-del="' + l.id + '">Delete</button></div>' +
-        (l.link ? '<a class="postlink" href="' + esc(l.link) + '" target="_blank" rel="noopener">Open the original post</a>' : '') + '</div>';
+        (l.link ? '<a class="btn-view" href="' + esc(l.link) + '" target="_blank" rel="noopener">🔗 View the lead</a>' : '') + '</div>';
     }
     if (S.staging.length) h += '<div class="card center"><button class="btn-danger" id="clearbtn">Clear all leads on this board</button></div>';
     return h;
@@ -890,8 +936,150 @@ a.b span{display:block;font-size:14px;color:#8a6d4f;font-style:italic;margin-top
   BOARDS.map(b => `<a class="b" href="/b/${b.slug}">${b.name}<span>${b.tagline}</span></a>`).join('') +
   `</div></body></html>`;
 
+/* ---------------- one-time area backfill ----------------
+   The live board's first 108 leads were pasted in before areas were tracked,
+   so their area column is blank even though every lead came from a known
+   import file. This map (post link -> area, built from
+   ~/workspace/lead-board-imports/) fills a lead's area ONLY when it is blank;
+   a lead that already has an area is never touched, so re-running this on
+   every start is a no-op once the blanks are filled. The one import entry
+   with no post link (YuryLiam Santana) is matched by name, which is unique
+   across all the import files. */
+const AREA_BACKFILL_BY_LINK = {
+  "https://www.facebook.com/groups/636170923432795/posts/2933429737040224": "Pecos, Texas",
+  "https://www.facebook.com/groups/1494881414160552/posts/4611671072481555": "Pecos, Texas",
+  "https://www.facebook.com/groups/1321717527914247/posts/29736189422707011": "Pecos, Texas",
+  "https://www.facebook.com/groups/873295040292902/posts/1713514622937602": "Pecos, Texas",
+  "https://www.facebook.com/groups/1494881414160552/posts/4602738753374787": "Pecos, Texas",
+  "https://www.facebook.com/groups/1494881414160552/posts/4598582690457060": "Pecos, Texas",
+  "https://www.facebook.com/groups/1494881414160552/posts/4597160923932570": "Pecos, Texas",
+  "https://www.facebook.com/groups/636170923432795/posts/2916585362057995": "Pecos, Texas",
+  "https://www.facebook.com/groups/1494881414160552/posts/4586559014992761": "Pecos, Texas",
+  "https://www.facebook.com/groups/1494881414160552/posts/4583304238651572": "Pecos, Texas",
+  "https://www.facebook.com/groups/1321717527914247/posts/29464831696509453": "Pecos, Texas",
+  "https://www.facebook.com/groups/1494881414160552/posts/4543828259265837": "Pecos, Texas",
+  "https://www.facebook.com/groups/1321717527914247/posts/29172363999089559": "Pecos, Texas",
+  "https://www.facebook.com/groups/1321717527914247/posts/29119618617697431": "Pecos, Texas",
+  "https://www.facebook.com/groups/873295040292902/posts/1702019847420413": "Pecos, Texas",
+  "https://www.facebook.com/groups/873295040292902/posts/1694868178135580": "Pecos, Texas",
+  "https://www.facebook.com/groups/636170923432795/posts/2881667728883092": "Pecos, Texas",
+  "https://www.facebook.com/groups/636170923432795/posts/2872187063164492": "Pecos, Texas",
+  "https://www.facebook.com/groups/873295040292902/posts/1663989071223491": "Pecos, Texas",
+  "https://www.facebook.com/groups/873295040292902/posts/1662140131408385": "Pecos, Texas",
+  "https://www.facebook.com/groups/1321717527914247/posts/28629399576719340": "Pecos, Texas",
+  "https://www.facebook.com/groups/1321717527914247/posts/28619703284355636": "Pecos, Texas",
+  "https://www.facebook.com/groups/1494881414160552/posts/4452491848399479": "Pecos, Texas",
+  "https://www.facebook.com/groups/1321717527914247/posts/28068809459445024": "Pecos, Texas",
+  "https://www.facebook.com/groups/1321717527914247/posts/27908032532189385": "Pecos, Texas",
+  "https://www.facebook.com/groups/1321717527914247/posts/27721265614199412": "Pecos, Texas",
+  "https://www.facebook.com/groups/1321717527914247/posts/27718841157775191": "Pecos, Texas",
+  "https://www.facebook.com/groups/1321717527914247/posts/26882216344771014": "Pecos, Texas",
+  "https://www.facebook.com/groups/1321717527914247/posts/26539038305755488": "Pecos, Texas",
+  "https://www.facebook.com/groups/207011816167097/posts/3326968700838044": "Central Texas",
+  "https://www.facebook.com/groups/596413767923530/posts/2204841507080740": "Central Texas",
+  "https://www.facebook.com/groups/207011816167097/posts/3323113247890256": "Central Texas",
+  "https://www.facebook.com/groups/596413767923530/posts/2200253844206173": "Central Texas",
+  "https://www.facebook.com/groups/596413767923530/posts/2199674940930730": "Central Texas",
+  "https://www.facebook.com/groups/596413767923530/posts/2197856357779255": "Central Texas",
+  "https://www.facebook.com/groups/596413767923530/posts/2198265907738300": "Central Texas",
+  "https://www.facebook.com/groups/1419376402314252/posts/2256237331961484": "Central Texas",
+  "https://www.facebook.com/groups/596413767923530/posts/2189805921917632": "Central Texas",
+  "https://www.facebook.com/groups/596413767923530/posts/2189153265316231": "Central Texas",
+  "https://www.facebook.com/groups/596413767923530/posts/2187795572118667": "Central Texas",
+  "https://www.facebook.com/groups/596413767923530/posts/2186756335555924": "Central Texas",
+  "https://www.facebook.com/groups/1419376402314252/posts/2245167126401838": "Central Texas",
+  "https://www.facebook.com/groups/596413767923530/posts/2180448772853347": "Central Texas",
+  "https://www.facebook.com/groups/596413767923530/posts/2179158246315733": "Central Texas",
+  "https://www.facebook.com/groups/596413767923530/posts/2178962129668678": "Central Texas",
+  "https://www.facebook.com/groups/1419376402314252/posts/2237928320459052": "Central Texas",
+  "https://www.facebook.com/groups/596413767923530/posts/2178205719744319": "Central Texas",
+  "https://www.facebook.com/groups/596413767923530/posts/2177987956432762": "Central Texas",
+  "https://www.facebook.com/groups/207011816167097/posts/3295295294005385": "Central Texas",
+  "https://www.facebook.com/groups/207011816167097/posts/3271853649682883": "Central Texas",
+  "https://facebook.com/groups/forrentbyownersa/permalink/2306667299898429": "San Antonio, Texas",
+  "https://facebook.com/groups/forrentbyownersa/permalink/2306609236570902": "San Antonio, Texas",
+  "https://facebook.com/groups/forrentbyownersa/permalink/2305321913366301": "San Antonio, Texas",
+  "https://facebook.com/groups/forrentbyownersa/permalink/2305320076699818": "San Antonio, Texas",
+  "https://facebook.com/groups/forrentbyownersa/permalink/2303196420245517": "San Antonio, Texas",
+  "https://facebook.com/groups/forrentbyownersa/permalink/2301382420426917": "San Antonio, Texas",
+  "https://facebook.com/groups/forrentbyownersa/permalink/2300174093881083": "San Antonio, Texas",
+  "https://facebook.com/groups/forrentbyownersa/permalink/2299216400643519": "San Antonio, Texas",
+  "https://facebook.com/groups/forrentbyownersa/permalink/2295257791039380": "San Antonio, Texas",
+  "https://facebook.com/groups/forrentbyownersa/permalink/2293866061178553": "San Antonio, Texas",
+  "https://facebook.com/groups/forrentbyownersa/permalink/2293786987853127": "San Antonio, Texas",
+  "https://facebook.com/groups/198682237623510/permalink/2429580797866965": "San Antonio, Texas",
+  "https://facebook.com/groups/forrentbyownersa/permalink/2292818337949992": "San Antonio, Texas",
+  "https://facebook.com/groups/forrentbyownersa/permalink/2290888971476262": "San Antonio, Texas",
+  "https://facebook.com/groups/198682237623510/permalink/2426448481513530": "San Antonio, Texas",
+  "https://facebook.com/groups/forrentbyownersa/permalink/2289272921637867": "San Antonio, Texas",
+  "https://facebook.com/groups/forrentbyownersa/permalink/2287202835178209": "San Antonio, Texas",
+  "https://facebook.com/groups/forrentbyownersa/permalink/2286634421901717": "San Antonio, Texas",
+  "https://facebook.com/groups/forrentbyownersa/permalink/2287305058501320": "San Antonio, Texas",
+  "https://www.facebook.com/groups/1490920631910297/posts/1908751910127165": "DFW, Texas",
+  "https://www.facebook.com/groups/1490920631910297/posts/1905925553743134": "DFW, Texas",
+  "https://www.facebook.com/groups/1490920631910297/posts/1906080407060982": "DFW, Texas",
+  "https://www.facebook.com/groups/1186432242685450/posts/1845658820096119": "DFW, Texas",
+  "https://www.facebook.com/groups/1490920631910297/posts/1897306544605035": "DFW, Texas",
+  "https://www.facebook.com/groups/1186432242685450/posts/1838461487482519": "DFW, Texas",
+  "https://www.facebook.com/groups/1490920631910297/posts/1891525715183118": "DFW, Texas",
+  "https://www.facebook.com/groups/1186432242685450/posts/1835210181140983": "DFW, Texas",
+  "https://www.facebook.com/groups/1490920631910297/posts/1890123878656635": "DFW, Texas",
+  "https://www.facebook.com/groups/1490920631910297/posts/1884747802527576": "DFW, Texas",
+  "https://www.facebook.com/groups/1490920631910297/posts/1884735405862149": "DFW, Texas",
+  "https://www.facebook.com/groups/1490920631910297/posts/1872211133781243": "DFW, Texas",
+  "https://www.facebook.com/groups/1490920631910297/posts/1870105417325148": "DFW, Texas",
+  "https://www.facebook.com/groups/1490920631910297/posts/1866274531041570": "DFW, Texas",
+  "https://www.facebook.com/groups/2694424370930838/posts/2858783797828227": "DFW, Texas",
+  "https://www.facebook.com/groups/1186432242685450/posts/1804840994177902": "DFW, Texas",
+  "https://www.facebook.com/groups/2694424370930838/posts/2848445335528740": "DFW, Texas",
+  "https://www.facebook.com/groups/348454897752268/permalink/1229241639673585": "Houston, Texas",
+  "https://www.facebook.com/groups/936031746439847/permalink/29954193310863638": "Houston, Texas",
+  "https://www.facebook.com/groups/936031746439847/permalink/29944361448513491": "Houston, Texas",
+  "https://www.facebook.com/groups/houstonhomerent/permalink/4511516762495735": "Houston, Texas",
+  "https://www.facebook.com/groups/houstonhomerent/permalink/4510263782621033": "Houston, Texas",
+  "https://www.facebook.com/groups/houstonhomerent/permalink/4508729419441136": "Houston, Texas",
+  "https://www.facebook.com/groups/houstonhomerent/permalink/4508710022776409": "Houston, Texas",
+  "https://www.facebook.com/groups/houstonhomerent/permalink/4508687189445359": "Houston, Texas",
+  "https://www.facebook.com/groups/houstonhomerent/permalink/4505777329736345": "Houston, Texas",
+  "https://www.facebook.com/groups/936031746439847/permalink/29814665914816379": "Houston, Texas",
+  "https://www.facebook.com/groups/houstonhomerent/permalink/4479815688999176": "Houston, Texas",
+  "https://www.facebook.com/groups/936031746439847/permalink/29635834102699562": "Houston, Texas",
+  "https://www.facebook.com/groups/936031746439847/permalink/29600636342886005": "Houston, Texas",
+  "https://www.facebook.com/groups/858840193510682/permalink/1217186404342724": "Houston, Texas",
+  "https://www.facebook.com/groups/936031746439847/permalink/29411302058486102": "Houston, Texas",
+  "https://www.facebook.com/marketplace/item/1452301423532206": "Pecos, Texas",
+  "https://www.facebook.com/marketplace/item/3968761723262294": "San Antonio, Texas",
+  "https://www.facebook.com/marketplace/item/1584249893026209": "Houston, Texas",
+  "https://www.facebook.com/groups/936031746439847/posts/29752536277696010": "Houston, Texas",
+  "https://www.facebook.com/groups/596413767923530/posts/2096255107939381": "Central Texas",
+  "https://www.facebook.com/groups/873295040292902/posts/1053716948917376": "Pecos, Texas",
+};
+const AREA_BACKFILL_BY_NAME = {
+  "yuryliam santana": "Pecos, Texas",
+};
+function backfillAreas() {
+  const rows = db.prepare("SELECT id, name, link FROM leads WHERE area IS NULL OR TRIM(area) = ''").all();
+  if (!rows.length) return;
+  const upd = db.prepare('UPDATE leads SET area = ? WHERE id = ?');
+  let byLink = 0, byName = 0, unmatched = 0;
+  for (const r of rows) {
+    const key = String(r.link || '').trim().replace(/\/+$/, '');
+    let area = key ? AREA_BACKFILL_BY_LINK[key] : '';
+    if (area) byLink++;
+    else {
+      area = AREA_BACKFILL_BY_NAME[String(r.name || '').trim().toLowerCase()] || '';
+      if (area) byName++;
+    }
+    if (area) upd.run(area, r.id); else unmatched++;
+  }
+  if (byLink + byName > 0) {
+    console.log('Area backfill: set area on ' + (byLink + byName) + ' lead(s) (' + byLink + ' by link, ' + byName + ' by name, ' + unmatched + ' unmatched).');
+  }
+}
+
 /* ---------------- server ---------------- */
 seed();
+backfillAreas();
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost');
