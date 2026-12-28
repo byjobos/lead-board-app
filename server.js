@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   created_at INTEGER);
 `);
 try { db.exec('ALTER TABLE members ADD COLUMN blocked INTEGER DEFAULT 0'); } catch { /* already there */ }
+try { db.exec('ALTER TABLE members ADD COLUMN paused INTEGER DEFAULT 0'); } catch { /* already there */ }
 
 const BOARDS = [
   { slug: 'sovy',    name: 'Sovy Realty Lead Board',        tagline: 'Rentals & home buyers · Texas' },
@@ -232,6 +233,7 @@ function genCode(len) {
 }
 
 /* ---------------- helpers ---------------- */
+const PAUSED_MSG = 'Your account is paused. Please call the administrator at 254-444-6935.';
 function boardSettings(slug) { return db.prepare('SELECT * FROM settings WHERE board_slug=?').get(slug); }
 function boardInfo(slug) { return db.prepare('SELECT * FROM boards WHERE slug=?').get(slug); }
 
@@ -280,7 +282,7 @@ function expireOffers(slug) {
     AND offer_expires_at IS NOT NULL AND offer_expires_at < ?`).run(slug, Date.now());
 }
 function offerNext(slug, leadId) {
-  const members = db.prepare('SELECT id FROM members WHERE board_slug=? ORDER BY joined_at, id').all(slug);
+  const members = db.prepare('SELECT id FROM members WHERE board_slug=? AND COALESCE(blocked,0)=0 AND COALESCE(paused,0)=0 ORDER BY joined_at, id').all(slug);
   if (!members.length) return;
   const s = boardSettings(slug);
   const idx = ((s.rr_cursor % members.length) + members.length) % members.length;
@@ -304,16 +306,18 @@ function boardState(req, slug) {
   expireOffers(slug);
   const sess = getSession(req);
   const viewer = { memberId: null, isAdmin: false, name: '' };
+  let notice = '';
   if (sess && sess.board_slug === slug) {
     viewer.isAdmin = !!sess.is_admin;
     if (sess.member_id) {
       const mem = db.prepare('SELECT * FROM members WHERE id=?').get(sess.member_id);
-      if (mem && !mem.blocked) { viewer.memberId = mem.id; viewer.name = mem.name; }
+      if (mem && !mem.blocked && !mem.paused) { viewer.memberId = mem.id; viewer.name = mem.name; }
+      else if (mem && mem.paused && !mem.blocked) notice = PAUSED_MSG; // session cut by a pause: show why
     }
   }
   const s = boardSettings(slug);
   const state = {
-    board: boardInfo(slug), viewer,
+    board: boardInfo(slug), viewer, notice,
     welcome_note: s.welcome_note, grab_window_minutes: s.grab_window_minutes,
     leads: [], staging: [], members: [], groups: [], invites: [], settings: null,
   };
@@ -341,13 +345,14 @@ async function api(req, res, slug, action) {
   const sess = getSession(req);
   const isAdmin = !!(sess && sess.board_slug === slug && sess.is_admin);
   let memberId = sess && sess.board_slug === slug ? sess.member_id : null;
+  let memberPaused = false;
   if (memberId) {
-    const mrow = db.prepare('SELECT blocked FROM members WHERE id=?').get(memberId);
-    if (!mrow || mrow.blocked) memberId = null; // blocked members lose access at once
+    const mrow = db.prepare('SELECT blocked, paused FROM members WHERE id=?').get(memberId);
+    if (!mrow || mrow.blocked || mrow.paused) { memberPaused = !!(mrow && mrow.paused && !mrow.blocked); memberId = null; } // blocked or paused members lose access at once
   }
   const body = req.method === 'POST' ? await readBody(req) : {};
   const needAdmin = () => { if (!isAdmin) { sendJson(res, 403, { error: 'Admin only' }); return true; } return false; };
-  const needMember = () => { if (!memberId && !isAdmin) { sendJson(res, 403, { error: 'Join first' }); return true; } return false; };
+  const needMember = () => { if (!memberId && !isAdmin) { sendJson(res, 403, { error: memberPaused ? PAUSED_MSG : 'Join first' }); return true; } return false; };
 
   switch (action) {
     case 'state': return sendJson(res, 200, boardState(req, slug));
@@ -364,6 +369,7 @@ async function api(req, res, slug, action) {
       if (invite && invite.used_by) member = db.prepare('SELECT * FROM members WHERE id=?').get(invite.used_by);
       if (!member) member = db.prepare('SELECT * FROM members WHERE board_slug=? AND lower(name)=lower(?)').get(slug, name);
       if (member && member.blocked) return sendJson(res, 403, { error: 'This invite has been blocked. Talk to José if you think this is a mistake.' });
+      if (member && member.paused) return sendJson(res, 403, { error: PAUSED_MSG });
       if (!member) {
         const info = db.prepare('INSERT INTO members (board_slug,name,joined_at,invite_id) VALUES (?,?,?,?)')
           .run(slug, name, new Date().toISOString(), invite ? invite.id : null);
@@ -477,6 +483,36 @@ async function api(req, res, slug, action) {
       return sendJson(res, 200, { ok: true });
     }
 
+    case 'pause-member': {
+      if (needAdmin()) return;
+      // Freezes the account only: record, join date and claimed leads stay as they are.
+      // The session row stays on file but is dead while paused: every request re-checks
+      // the paused flag, and the member is shown the paused notice instead of the board.
+      db.prepare('UPDATE members SET paused=1 WHERE id=? AND board_slug=?').run(body.id, slug);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    case 'unpause-member': {
+      if (needAdmin()) return;
+      db.prepare('UPDATE members SET paused=0 WHERE id=? AND board_slug=?').run(body.id, slug);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    case 'delete-member': {
+      if (needAdmin()) return;
+      const mem = db.prepare('SELECT * FROM members WHERE id=? AND board_slug=?').get(body.id, slug);
+      if (!mem) return sendJson(res, 404, { error: 'Member not found' });
+      // Claimed leads go back to the open pool; their notes and status stay with the lead.
+      db.prepare('UPDATE leads SET claimed_by=NULL, offered_to=NULL, offer_expires_at=NULL WHERE claimed_by=? AND board_slug=?').run(mem.id, slug);
+      db.prepare('UPDATE leads SET offered_to=NULL, offer_expires_at=NULL WHERE offered_to=? AND board_slug=?').run(mem.id, slug);
+      db.prepare('DELETE FROM sessions WHERE member_id=? AND board_slug=?').run(mem.id, slug);
+      // Their personal invite code dies with the account.
+      db.prepare('DELETE FROM invites WHERE used_by=? AND board_slug=?').run(mem.id, slug);
+      if (mem.invite_id) db.prepare('DELETE FROM invites WHERE id=? AND board_slug=?').run(mem.invite_id, slug);
+      db.prepare('DELETE FROM members WHERE id=? AND board_slug=?').run(mem.id, slug);
+      return sendJson(res, 200, { ok: true });
+    }
+
     case 'add-group': {
       if (needAdmin()) return;
       db.prepare('INSERT INTO groups_tbl (board_slug,name,area,link,note) VALUES (?,?,?,?,?)')
@@ -559,6 +595,8 @@ const PAGE = `<!DOCTYPE html>
   .sect { margin: 22px 0 4px; font-size:21px; color:#7a3f16; border-bottom:2px solid #e7d9c3; padding-bottom:4px; }
   .blocked { opacity:.65; border-color:#b3402a !important; }
   .blockedtag { background:#b3402a; color:#fff; border-radius:999px; padding:2px 9px; font-size:12px; font-weight:bold; }
+  .paused { opacity:.65; border-color:#d9903f !important; }
+  .pausedtag { background:#d9903f; color:#fff; border-radius:999px; padding:2px 9px; font-size:12px; font-weight:bold; }
   .note { border-top:1px dashed #e7d9c3; padding:7px 0 2px; font-size:14px; }
   .check { font-size:15px; }
   .hidden { display:none; }
@@ -595,6 +633,7 @@ function render() {
 function loginHtml() {
   const prefill = esc(qs.get('code') || '');
   return '<header class="top"><h1>' + esc(S.board.name) + '</h1><p class="tag">' + esc(S.board.tagline) + '</p></header>' +
+  (S.notice ? '<div class="card" style="border-color:#b3402a;background:#fbe3dc"><p style="margin:0;font-weight:bold;color:#8c2f1c">' + esc(S.notice) + '</p></div>' : '') +
   (S.welcome_note ? '<div class="card"><p>' + esc(S.welcome_note) + '</p></div>' : '') +
   '<div class="card"><h3>Join the board</h3>' +
   '<p class="muted">Type your name and the invite code from your invite message. No account needed.</p>' +
@@ -721,12 +760,16 @@ function tabHtml(tab) {
   if (tab === 'members') {
     let h = '<h2 class="sect">Members (' + S.members.length + ')</h2>';
     for (const m of S.members) {
-      h += '<div class="card' + (m.blocked ? ' blocked' : '') + '"><strong>' + esc(m.name) + '</strong>' +
+      h += '<div class="card' + (m.blocked ? ' blocked' : '') + (m.paused ? ' paused' : '') + '"><strong>' + esc(m.name) + '</strong>' +
         (m.blocked ? ' <span class="blockedtag">BLOCKED</span>' : '') +
+        (m.paused ? ' <span class="pausedtag">PAUSED</span>' : '') +
         '<br><span class="muted">Joined ' + new Date(m.joined_at).toLocaleDateString('en-US', { month:'short', day:'numeric', year:'numeric' }) + '</span>' +
         '<div class="row" style="margin-top:8px">' +
+        (m.paused ? '<button class="btn-soft btn-small" data-unpause="' + m.id + '">Unpause</button>'
+                  : '<button class="btn-soft btn-small" data-pause="' + m.id + '">Pause</button>') +
         (m.blocked ? '<button class="btn-soft btn-small" data-unblock="' + m.id + '">Unblock</button>'
-                   : '<button class="btn-danger btn-small" data-block="' + m.id + '">Block</button>') + '</div></div>';
+                   : '<button class="btn-danger btn-small" data-block="' + m.id + '">Block</button>') +
+        '<button class="btn-danger btn-small" data-del-member="' + m.id + '">Delete</button>' + '</div></div>';
     }
     if (!S.members.length) h += '<p class="muted">Nobody has joined yet.</p>';
     return h;
@@ -791,6 +834,12 @@ function wireTab(t) {
   if (t === 'members') {
     document.querySelectorAll('[data-block]').forEach(b => b.onclick = async () => { if (confirm('Block this person? Their code stops working and they see no leads.')) { await api('block-member', { id: +b.dataset.block }); await load(); reTab('members'); } });
     document.querySelectorAll('[data-unblock]').forEach(b => b.onclick = async () => { await api('unblock-member', { id: +b.dataset.unblock }); await load(); reTab('members'); });
+    document.querySelectorAll('[data-pause]').forEach(b => b.onclick = async () => { await api('pause-member', { id: +b.dataset.pause }); await load(); reTab('members'); });
+    document.querySelectorAll('[data-unpause]').forEach(b => b.onclick = async () => { await api('unpause-member', { id: +b.dataset.unpause }); await load(); reTab('members'); });
+    document.querySelectorAll('[data-del-member]').forEach(b => b.onclick = async () => {
+      if (!b.dataset.armed) { b.dataset.armed = '1'; b.textContent = 'Tap again to confirm delete'; setTimeout(() => { b.dataset.armed = ''; b.textContent = 'Delete'; }, 3500); return; }
+      await api('delete-member', { id: +b.dataset.delMember }); await load(); reTab('members');
+    });
   }
   if (t === 'groups') {
     on('gadd', async () => { await api('add-group', { name: $('gname').value, area: $('garea').value, link: $('glink').value }); await load(); reTab('groups'); });
