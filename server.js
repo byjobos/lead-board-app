@@ -42,6 +42,9 @@ CREATE TABLE IF NOT EXISTS groups_tbl (
 CREATE TABLE IF NOT EXISTS sessions (
   token TEXT PRIMARY KEY, board_slug TEXT, member_id INTEGER, is_admin INTEGER DEFAULT 0,
   created_at INTEGER);
+CREATE TABLE IF NOT EXISTS grab_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, board_slug TEXT, status TEXT DEFAULT 'running',
+  started_at TEXT, finished_at TEXT, status_line TEXT DEFAULT '', area TEXT DEFAULT '');
 `);
 try { db.exec('ALTER TABLE members ADD COLUMN blocked INTEGER DEFAULT 0'); } catch { /* already there */ }
 try { db.exec('ALTER TABLE members ADD COLUMN paused INTEGER DEFAULT 0'); } catch { /* already there */ }
@@ -261,6 +264,42 @@ function inviteMessage(slug, name, code) {
   return `Hi ${name}, José added you to the ${b.name}.\n${inviteLink(slug, code)}\nYour code: ${code}\nJust type your name to get in.`;
 }
 
+/* ---------------- live grab runs ----------------
+   A grab run is opened by the Fresh grab / grab-start action, updated by the
+   assistant while it sweeps (grab-progress), and closed by grab-finish.
+   Leads that land in staging during the run window (created_at between the
+   run's start and, once done, its finish) are the run's live feed. */
+const GRAB_STALE_MS = 3 * 60 * 60 * 1000;
+function runRow(slug, status) {
+  if (status) return db.prepare('SELECT * FROM grab_runs WHERE board_slug=? AND status=? ORDER BY id DESC LIMIT 1').get(slug, status) || null;
+  return db.prepare('SELECT * FROM grab_runs WHERE board_slug=? ORDER BY id DESC LIMIT 1').get(slug) || null;
+}
+function grabRunInfo(slug) {
+  const run = runRow(slug, 'running') || runRow(slug);
+  if (!run) return { run: null, stale: false, total: 0, byArea: [], feed: [] };
+  const end = run.status === 'done' && run.finished_at ? run.finished_at : '9999-12-31T23:59:59.999Z';
+  const rows = db.prepare('SELECT * FROM leads WHERE board_slug=? AND created_at>=? AND created_at<=? ORDER BY created_at DESC, id DESC LIMIT 100')
+    .all(slug, run.started_at, end);
+  const counts = {};
+  for (const r of rows) { const a = r.area || 'Area not listed'; counts[a] = (counts[a] || 0) + 1; }
+  const byArea = Object.keys(counts).sort().map(area => ({ area, count: counts[area] }));
+  const viewer = { memberId: null, isAdmin: false };
+  return {
+    run: { id: run.id, status: run.status, started_at: run.started_at, finished_at: run.finished_at,
+           status_line: run.status_line || '', area: run.area || '' },
+    stale: run.status === 'running' && (Date.now() - new Date(run.started_at).getTime() > GRAB_STALE_MS),
+    total: rows.length, byArea,
+    feed: rows.map(r => publicLead(r, viewer)),
+  };
+}
+function startGrabRun(slug) {
+  const now = new Date().toISOString();
+  // A fresh grab closes out any run still marked running, then opens a new one.
+  db.prepare("UPDATE grab_runs SET status='done', finished_at=? WHERE board_slug=? AND status='running'").run(now, slug);
+  const info = db.prepare("INSERT INTO grab_runs (board_slug,status,started_at,status_line,area) VALUES (?,'running',?,'Waiting for the sweep to start','')").run(slug, now);
+  return db.prepare('SELECT * FROM grab_runs WHERE id=?').get(info.lastInsertRowid);
+}
+
 function getSession(req) {
   const cookie = req.headers.cookie || '';
   const m = cookie.match(/lb_session=([a-f0-9]{48})/);
@@ -335,7 +374,7 @@ function boardState(req, slug) {
   const state = {
     board: boardInfo(slug), viewer, notice,
     welcome_note: s.welcome_note, grab_window_minutes: s.grab_window_minutes,
-    leads: [], staging: [], members: [], groups: [], invites: [], settings: null,
+    leads: [], staging: [], members: [], groups: [], invites: [], settings: null, grab: null,
   };
   state.groups = db.prepare('SELECT * FROM groups_tbl WHERE board_slug=? ORDER BY id').all(slug);
   if (viewer.memberId || viewer.isAdmin) {
@@ -352,6 +391,7 @@ function boardState(req, slug) {
     state.members = db.prepare('SELECT * FROM members WHERE board_slug=? ORDER BY joined_at, id').all(slug);
     state.invites = db.prepare('SELECT i.*, m.name AS used_by_name FROM invites i LEFT JOIN members m ON m.id=i.used_by WHERE i.board_slug=? ORDER BY i.id DESC').all(slug);
     state.settings = { admin_code: s.admin_code, grab_window_minutes: s.grab_window_minutes, welcome_note: s.welcome_note, general_invite_code: s.general_invite_code, base_url: s.base_url || DEFAULT_BASE_URL };
+    state.grab = grabRunInfo(slug);
   }
   return state;
 }
@@ -576,6 +616,38 @@ async function api(req, res, slug, action) {
       return sendJson(res, 200, { ok: true });
     }
 
+    case 'grab-start': {
+      if (needAdmin()) return;
+      const run = startGrabRun(slug);
+      return sendJson(res, 200, { ok: true, run });
+    }
+
+    case 'grab-progress': {
+      if (needAdmin()) return;
+      const run = runRow(slug, 'running');
+      if (!run) return sendJson(res, 409, { error: 'No grab is running on this board.' });
+      const area = body.area !== undefined ? String(body.area).slice(0, 120) : (run.area || '');
+      const lineIn = body.status_line !== undefined ? body.status_line : body.line;
+      const line = lineIn !== undefined ? String(lineIn).slice(0, 300) : (run.status_line || '');
+      db.prepare('UPDATE grab_runs SET area=?, status_line=? WHERE id=?').run(area, line, run.id);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    case 'grab-finish': {
+      if (needAdmin()) return;
+      const run = runRow(slug, 'running');
+      if (!run) return sendJson(res, 409, { error: 'No grab is running on this board.' });
+      const line = body.status_line ? String(body.status_line).slice(0, 300) : (run.status_line || '');
+      db.prepare("UPDATE grab_runs SET status='done', finished_at=?, status_line=? WHERE id=?")
+        .run(new Date().toISOString(), line, run.id);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    case 'grab-state': {
+      if (needAdmin()) return;
+      return sendJson(res, 200, { ok: true, grab: grabRunInfo(slug) });
+    }
+
     default: return sendJson(res, 404, { error: 'Unknown action' });
   }
 }
@@ -633,6 +705,19 @@ const PAGE = `<!DOCTYPE html>
   .blockedtag { background:#b3402a; color:#fff; border-radius:999px; padding:2px 9px; font-size:12px; font-weight:bold; }
   .paused { opacity:.65; border-color:#d9903f !important; }
   .pausedtag { background:#d9903f; color:#fff; border-radius:999px; padding:2px 9px; font-size:12px; font-weight:bold; }
+  .grabbanner { border-radius:16px; padding:18px 16px; margin:14px 0; text-align:center; }
+  .grabbanner.run { background:#e2f0e4; border:1px solid #9dc7a5; color:#256b3c; }
+  .grabbanner.done { background:#efe3cd; border:1px solid #e7d9c3; color:#7a3f16; }
+  .grabbanner.idle { background:#fffdf8; border:1px dashed #d9c6a5; color:#8a6d4f; }
+  .grabbanner .big { font-size:24px; font-weight:bold; letter-spacing:1px; }
+  .pulse { display:inline-block; width:12px; height:12px; border-radius:50%; background:#2e9e4f; margin-right:9px;
+           vertical-align:middle; animation:pl 1.2s ease-in-out infinite; }
+  @keyframes pl { 0%,100% { opacity:1; transform:scale(1); } 50% { opacity:.35; transform:scale(.75); } }
+  .chip { display:inline-block; background:#f3e3c2; color:#7a3f16; border-radius:999px; padding:3px 11px;
+          font-size:13px; font-weight:bold; margin:2px 3px 2px 0; }
+  .feeditem { display:flex; gap:8px; align-items:baseline; flex-wrap:wrap; padding:9px 2px; border-bottom:1px dashed #e7d9c3; font-size:15px; }
+  .feeditem:last-child { border-bottom:none; }
+  .feeditem .tm { margin-left:auto; color:#8a6d4f; font-size:13px; white-space:nowrap; }
   .note { border-top:1px dashed #e7d9c3; padding:7px 0 2px; font-size:14px; }
   .check { font-size:15px; }
   .hidden { display:none; }
@@ -756,7 +841,8 @@ function boardHtml() {
     ' · <a href="#" id="logout">Sign out</a></p></header>';
   if (v.isAdmin) {
     h += '<div class="tabs" id="tabs">' +
-      ['board','staging','invites','members','groups','settings'].map(t => '<button data-tab="' + t + '"' + (t === 'board' ? ' class="on"' : '') + '>' + t[0].toUpperCase() + t.slice(1) + (t === 'staging' && S.staging.length ? ' (' + S.staging.length + ')' : '') + '</button>').join('') + '</div>' +
+      [['board','Board'],['staging','Staging'],['livegrab','Live Grab'],['invites','Invites'],['members','Members'],['groups','Groups'],['settings','Settings']]
+        .map(([t, label]) => '<button data-tab="' + t + '"' + (t === 'board' ? ' class="on"' : '') + '>' + label + (t === 'staging' && S.staging.length ? ' (' + S.staging.length + ')' : '') + '</button>').join('') + '</div>' +
       '<div id="tabbody"></div>';
   }
   h += '<div id="boardbody">' + frontHtml() + '</div>';
@@ -784,7 +870,59 @@ function frontHtml() {
   }
   return h;
 }
+function fmtDuration(ms) {
+  if (ms == null || isNaN(ms) || ms < 0) return '';
+  const s = Math.round(ms / 1000);
+  if (s < 60) return s + ' sec';
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + ' min ' + (s % 60) + ' sec';
+  return Math.floor(m / 60) + ' h ' + (m % 60) + ' min';
+}
+function liveGrabHtml() {
+  const g = S.grab || { run: null, stale: false, total: 0, byArea: [], feed: [] };
+  const run = g.run;
+  let h = '';
+  if (run && run.status === 'running') {
+    h += '<div class="grabbanner run"><div class="big"><span class="pulse"></span>GRAB RUNNING</div>' +
+      '<p style="margin:6px 0 0">Started ' + new Date(run.started_at).toLocaleString() + ' · <span data-elapsed="' + esc(run.started_at) + '">0:00</span> in</p>' +
+      (g.stale ? '<p style="margin:8px 0 0;font-weight:bold">⚠ This run has been open over 3 hours with no finish — it may be stale.</p>' : '') +
+      '<p style="margin:8px 0 0;font-size:17px"><strong>' + esc(run.status_line || 'Sweeping…') + '</strong>' +
+      (run.area ? '<br>Now sweeping: <strong>' + esc(run.area) + '</strong>' : '') + '</p></div>';
+    h += '<div class="card center"><p class="muted" style="margin:0 0 8px">Starting a fresh grab closes this run first.</p>' +
+      '<div class="row" style="justify-content:center"><button class="btn-soft" id="grabfinish">Finish this grab</button>' +
+      '<button class="btn-main" style="width:auto" id="grabstart">Start a fresh grab</button></div></div>';
+  } else if (run && run.status === 'done') {
+    const dur = fmtDuration(new Date(run.finished_at) - new Date(run.started_at));
+    h += '<div class="grabbanner done"><div class="big">LAST GRAB DONE ✓</div>' +
+      '<p style="margin:6px 0 0">Ran ' + new Date(run.started_at).toLocaleString() + (dur ? ' · took ' + dur : '') + '</p>' +
+      '<p style="margin:6px 0 0;font-size:17px"><strong>' + g.total + ' lead' + (g.total === 1 ? '' : 's') + ' landed</strong></p></div>' +
+      '<div class="card center"><button class="btn-main" id="grabstart" style="width:auto;padding:13px 26px">Start a fresh grab</button>' +
+      '<p class="muted" style="margin:8px 0 0">Flips this board to RUNNING, and new leads stream in here live as the sweep lands them.</p></div>';
+  } else {
+    h += '<div class="grabbanner idle"><div class="big">NO GRAB RUNNING</div><p style="margin:6px 0 0">No grab has run on this board yet.</p></div>' +
+      '<div class="card center"><button class="btn-main" id="grabstart" style="width:auto;padding:13px 26px">Start a fresh grab</button>' +
+      '<p class="muted" style="margin:8px 0 0">Flips this board to RUNNING, and new leads stream in here live as the sweep lands them.</p></div>';
+  }
+  if (run) {
+    h += '<h2 class="sect">' + (run.status === 'running' ? 'Landed so far' : 'Landed in that run') + ' (' + g.total + ')</h2>';
+    if (g.byArea.length) h += '<p>' + g.byArea.map(x => '<span class="chip">📍 ' + esc(x.area) + ' · ' + x.count + '</span>').join('') + '</p>';
+    if (g.feed.length) {
+      h += '<div class="card" style="padding:6px 16px">';
+      for (const l of g.feed) {
+        h += '<div class="feeditem"><strong>' + esc(l.name) + '</strong>' +
+          '<span class="loc" style="margin:0">📍 ' + esc(l.area || 'Area not listed') + '</span>' +
+          (l.source ? '<span class="muted">' + esc(l.source) + '</span>' : '') +
+          '<span class="tm">' + esc(fmtAdded(l.created_at)) + '</span></div>';
+      }
+      h += '</div>';
+    } else {
+      h += '<p class="muted">Nothing has landed ' + (run.status === 'running' ? 'yet — this page refreshes itself while you watch.' : 'in that run.') + '</p>';
+    }
+  }
+  return h;
+}
 function tabHtml(tab) {
+  if (tab === 'livegrab') return liveGrabHtml();
   if (tab === 'staging') {
     let h = '<div class="card"><h3>Add leads</h3><div class="err" id="aerr"></div><div class="okmsg" id="aok"></div>' +
       '<label>Paste one lead, or a whole list</label><textarea id="bulk" rows="6" placeholder="Dec 27: Jane Doe, looking for a 2 bed house in Pecos&#10;Post: https://www.facebook.com/..."></textarea>' +
@@ -864,12 +1002,33 @@ function wireBoard() {
   const tabs = $('tabs');
   if (tabs) {
     let cur = 'board';
-    const show = t => { cur = t; document.querySelectorAll('#tabs button').forEach(x => x.classList.toggle('on', x.dataset.tab === t)); $('tabbody').innerHTML = t === 'board' ? '' : tabHtml(t); $('boardbody').style.display = t === 'board' ? '' : 'none'; wireTab(t); };
+    let liveTimer = null;
+    const show = t => {
+      cur = t;
+      if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
+      document.querySelectorAll('#tabs button').forEach(x => x.classList.toggle('on', x.dataset.tab === t));
+      $('tabbody').innerHTML = t === 'board' ? '' : tabHtml(t);
+      $('boardbody').style.display = t === 'board' ? '' : 'none';
+      wireTab(t);
+      if (t === 'livegrab') {
+        liveTimer = setInterval(async () => {
+          try {
+            const r = await api('grab-state');
+            S.grab = r.grab;
+            if (cur === 'livegrab') { $('tabbody').innerHTML = tabHtml('livegrab'); wireTab('livegrab'); }
+          } catch (e) { /* keep watching */ }
+        }, 3000);
+      }
+    };
     tabs.querySelectorAll('button').forEach(b => b.onclick = () => show(b.dataset.tab));
   }
 }
 function wireTab(t) {
   const on = (id, fn) => { const el = $(id); if (el) el.onclick = fn; };
+  if (t === 'livegrab') {
+    on('grabstart', async () => { try { await api('grab-start'); await load(); reTab('livegrab'); } catch (e) { alert(e.message); } });
+    on('grabfinish', async () => { try { await api('grab-finish'); await load(); reTab('livegrab'); } catch (e) { alert(e.message); } });
+  }
   if (t === 'staging') {
     on('addbtn', async () => {
       try { const r = await api('add-lead', { text: $('bulk').value, area: $('barea').value });
@@ -915,6 +1074,11 @@ function wireTab(t) {
 function reTab(t) { const btn = document.querySelector('#tabs button[data-tab="' + t + '"]'); if (btn) btn.click(); }
 setInterval(() => {
   const now = Date.now();
+  document.querySelectorAll('[data-elapsed]').forEach(el => {
+    const s = Math.max(0, Math.floor((now - new Date(el.dataset.elapsed).getTime()) / 1000));
+    const hh = Math.floor(s / 3600), mm = Math.floor((s % 3600) / 60), ss = s % 60;
+    el.textContent = (hh ? hh + ':' + String(mm).padStart(2, '0') : String(mm)) + ':' + String(ss).padStart(2, '0');
+  });
   document.querySelectorAll('[data-exp]').forEach(el => {
     const left = Math.max(0, Math.round((+el.dataset.exp - now) / 1000));
     el.textContent = left > 0 ? Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0') + ' left' : 'open to everyone now';
