@@ -360,8 +360,19 @@ async function api(req, res, slug, action) {
     case 'join': {
       const name = String(body.name || '').trim();
       const code = String(body.code || '').trim().toUpperCase();
-      if (!name || !code) return sendJson(res, 400, { error: 'Type your name and your invite code.' });
+      if (!name) return sendJson(res, 400, { error: 'Type your name and your invite code.' });
       const s = boardSettings(slug);
+      // Name-only sign-in: an existing member gets straight back into their
+      // own account with just their name, no code needed. New names still
+      // need a valid invite code (handled by the code path below).
+      if (!code) {
+        const existing = db.prepare('SELECT * FROM members WHERE board_slug=? AND lower(name)=lower(?)').get(slug, name);
+        if (!existing) return sendJson(res, 403, { error: 'That code is not on the list. Check the code in your invite message.' });
+        if (existing.blocked) return sendJson(res, 403, { error: 'This invite has been blocked. Talk to José if you think this is a mistake.' });
+        if (existing.paused) return sendJson(res, 403, { error: PAUSED_MSG });
+        newSession(res, slug, existing.id, false);
+        return sendJson(res, 200, { ok: true, member: { id: existing.id, name: existing.name } });
+      }
       let invite = db.prepare('SELECT * FROM invites WHERE board_slug=? AND code=?').get(slug, code);
       const isGeneral = code === (s.general_invite_code || '').toUpperCase();
       if (!invite && !isGeneral) return sendJson(res, 403, { error: 'That code is not on the list. Check the code in your invite message.' });
@@ -636,11 +647,12 @@ function loginHtml() {
   (S.notice ? '<div class="card" style="border-color:#b3402a;background:#fbe3dc"><p style="margin:0;font-weight:bold;color:#8c2f1c">' + esc(S.notice) + '</p></div>' : '') +
   (S.welcome_note ? '<div class="card"><p>' + esc(S.welcome_note) + '</p></div>' : '') +
   '<div class="card"><h3>Join the board</h3>' +
-  '<p class="muted">Type your name and the invite code from your invite message. No account needed.</p>' +
+  '<p class="muted">New here? Type your name and the invite code from your invite message.</p>' +
+  '<p class="muted">Already have an account? Just type your name and tap Sign in, no code needed.</p>' +
   '<div class="err" id="err"></div>' +
   '<label>Your name</label><input id="jname" autocomplete="name" placeholder="Your name">' +
-  '<label>Invite code</label><input id="jcode" value="' + prefill + '" placeholder="Invite code" style="text-transform:uppercase">' +
-  '<button class="btn-main" id="joinbtn">Join</button>' +
+  '<label>Invite code (new members)</label><input id="jcode" value="' + prefill + '" placeholder="Invite code" style="text-transform:uppercase">' +
+  '<button class="btn-main" id="joinbtn">Sign in</button>' +
   '<p class="center muted" style="margin-top:14px">Running this board? <a href="#" id="adminlink">Back office sign in</a></p>' +
   '<div id="adminbox" class="hidden"><label>Admin code</label><input id="acode" type="password" placeholder="Admin code">' +
   '<button class="btn-soft" id="adminbtn" style="width:100%">Open back office</button></div></div>';
